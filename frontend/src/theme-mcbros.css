@@ -84,6 +84,39 @@
   background-clip: text;
 }
 
+/* Auth frosted obsidian glass card (matching auth.themcbros.com Access Panel) */
+.mb-auth-card {
+  position: relative;
+  background: rgba(14, 18, 23, 0.74) !important;
+  -webkit-backdrop-filter: blur(14px) saturate(1.12);
+  backdrop-filter: blur(14px) saturate(1.12);
+  border: 1px solid rgba(148, 184, 204, 0.18) !important;
+  box-shadow:
+    0 1px 0 hsla(0 0% 100% / 0.06) inset,
+    0 28px 72px -24px rgba(0, 0, 0, 0.92),
+    0 0 0 1px rgba(148, 184, 204, 0.10);
+  animation: mb-card-in 420ms var(--mb-ease) both;
+}
+.mb-auth-card::before {
+  content: "";
+  position: absolute;
+  inset: -44px -32px auto -32px;
+  height: 220px;
+  z-index: -1;
+  pointer-events: none;
+  background: radial-gradient(60% 120% at 50% 0%, rgba(255, 122, 26, 0.28), transparent 72%);
+}
+.mb-auth-header {
+  background: linear-gradient(180deg, rgba(11, 14, 18, 0.72) 0%, rgba(14, 18, 23, 0.45) 100%);
+}
+@keyframes mb-card-in {
+  from { opacity: 0; transform: translateY(12px) scale(0.985); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mb-auth-card { animation: none !important; }
+}
+
 /* Subtle custom scrollbars */
 ::-webkit-scrollbar {
   width: 7px;

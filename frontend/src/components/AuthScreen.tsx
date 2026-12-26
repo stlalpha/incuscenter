@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Shield, Lock, AlertCircle, KeyRound, Copy, Check } from 'lucide-react';
 import QRCode from 'qrcode';
 import { api } from '../api';
 import mcbrosWordmark from '../assets/mcbros-wordmark.webp';
+import { McBrosEmberCanvas } from './McBrosEmberCanvas';
 import type { User } from '../types';
 
 interface AuthScreenProps {
@@ -34,6 +35,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [pendingUser, setPendingUser] = useState<User | null>(null);
   const [copiedCodes, setCopiedCodes] = useState(false);
+  const cardRef = useRef<HTMLDivElement | null>(null);
 
   // Tenant invitation acceptance (?invite=<token>)
   const [inviteToken, setInviteToken] = useState<string>(() => {
@@ -138,29 +140,29 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   };
 
   return (
-    <div
-      className="min-h-screen flex items-center justify-center p-4"
-      style={{
-        background:
-          'radial-gradient(circle at 18% 22%, rgba(255, 122, 26, 0.16), transparent 44%), radial-gradient(circle at 82% 78%, rgba(34, 211, 238, 0.13), transparent 46%), #0B0D10',
-      }}
-    >
-      <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl overflow-hidden border border-slate-200">
-        <div className="relative bg-[#0E1216] px-6 py-6 text-[#F4F7FA]">
+    <div className="relative min-h-screen flex items-center justify-center p-4 overflow-hidden bg-[#0B0D10]">
+      <McBrosEmberCanvas cardRef={cardRef} />
+
+      <div
+        ref={cardRef}
+        className="mb-auth-card relative z-10 w-full max-w-md rounded-2xl"
+      >
+        <div className="mb-auth-header relative px-7 pt-8 pb-6 text-center text-[#F4F7FA] rounded-t-2xl overflow-hidden">
           <div className="mb-copper-bar absolute bottom-0 left-0 right-0 h-[3px]" />
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col items-center gap-3">
             <img
               src={mcbrosWordmark}
               alt="MCBROS"
-              className="h-9 w-auto self-start object-contain select-none drop-shadow-[0_2px_10px_rgba(255,122,26,0.28)]"
+              className="h-16 sm:h-[72px] w-auto mx-auto object-contain select-none"
+              style={{ filter: 'drop-shadow(0 3px 18px hsla(27, 100%, 60%, 0.34))' }}
             />
-            <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em]">
+            <div className="flex items-center justify-center gap-2 text-[11px] font-mono uppercase tracking-[0.18em]">
               <span className="text-[#22D3EE] font-semibold">iCenter</span>
               <span className="text-slate-600">·</span>
-              <span className="text-slate-400">Multi-Host Control Plane</span>
+              <span className="text-slate-300">Multi-Host Control Plane</span>
             </div>
           </div>
-          <p className="text-xs text-slate-300 mt-3">
+          <p className="text-xs text-slate-300 mt-3 max-w-xs mx-auto leading-relaxed">
             {totpStep === 'verify'
               ? 'Enter the 6-digit code from your authenticator app or a single-use recovery code.'
               : totpStep === 'enroll'
