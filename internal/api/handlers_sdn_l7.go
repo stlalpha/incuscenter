@@ -335,7 +335,8 @@ func (s *Server) handleProbeSDNL7(w http.ResponseWriter, r *http.Request) {
 
 	backends := s.loadSDNL7Backends(lbID)
 	client := &http.Client{
-		Timeout: 4 * time.Second,
+		Timeout:   4 * time.Second,
+		Transport: outbound.NewSafeTransport(nil),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if err := outbound.Check(req.URL.String()); err != nil {
 				return err

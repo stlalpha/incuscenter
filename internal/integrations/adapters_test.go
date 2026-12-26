@@ -8,6 +8,7 @@ import (
 )
 
 func TestQueryRedfish(t *testing.T) {
+	t.Setenv("INCUSCENTER_ALLOW_LOOPBACK_OUTBOUND", "true")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/redfish/v1/Systems":
@@ -39,6 +40,7 @@ func TestQueryRedfish(t *testing.T) {
 }
 
 func TestQueryKubernetes(t *testing.T) {
+	t.Setenv("INCUSCENTER_ALLOW_LOOPBACK_OUTBOUND", "true")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-token" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -69,6 +71,7 @@ func TestQueryKubernetes(t *testing.T) {
 }
 
 func TestQueryTrueNASAndLINSTOR(t *testing.T) {
+	t.Setenv("INCUSCENTER_ALLOW_LOOPBACK_OUTBOUND", "true")
 	tnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v2.0/system/info":

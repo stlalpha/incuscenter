@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"incuscenter/internal/outbound"
 )
 
 // ClientConfig contains connection parameters for any enterprise adapter.
@@ -32,9 +34,16 @@ func newHTTPClient(cfg ClientConfig) *http.Client {
 			tlsCfg.RootCAs = pool
 		}
 	}
+	tr := outbound.NewSafeTransport(&http.Transport{TLSClientConfig: tlsCfg})
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			return outbound.Check(req.URL.String())
+		},
 	}
 }
 

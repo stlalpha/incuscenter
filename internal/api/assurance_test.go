@@ -45,6 +45,7 @@ func assuranceBMC(t *testing.T, c parityClient, server http.HandlerFunc) string 
 }
 
 func TestAssuranceFailover(t *testing.T) {
+	t.Setenv("INCUSCENTER_ALLOW_LOOPBACK_OUTBOUND", "true")
 	// Cases with a contradictory response test defense in depth: a synchronous
 	// success should not override a server which continues to report PowerState On.
 	for _, tc := range []struct {

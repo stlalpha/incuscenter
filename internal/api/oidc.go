@@ -15,6 +15,7 @@ import (
 
 	"incuscenter/internal/auth"
 	"incuscenter/internal/crypto"
+	"incuscenter/internal/outbound"
 )
 
 type oidcConfigRecord struct {
@@ -181,17 +182,29 @@ func (s *Server) handleUpdateOIDCConfig(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"oidc": updated})
 }
 
+func (s *Server) oidcHTTPClient() *http.Client {
+	if s.oidcTransport != nil {
+		return &http.Client{Transport: s.oidcTransport, Timeout: 10 * time.Second}
+	}
+	return outbound.NewSafeClient(10 * time.Second)
+}
+
 func (s *Server) fetchOIDCDiscovery(ctx context.Context, issuer string) (*oidcDiscovery, error) {
 	if err := validateOIDCIssuerURL(issuer); err != nil {
 		return nil, err
 	}
 	normIssuer := strings.TrimRight(strings.TrimSpace(issuer), "/")
 	discURL := normIssuer + "/.well-known/openid-configuration"
+	if s.oidcTransport == nil {
+		if err := outbound.Check(discURL); err != nil {
+			return nil, fmt.Errorf("OIDC issuer blocked by SSRF policy: %w", err)
+		}
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Transport: s.oidcTransport, Timeout: 10 * time.Second}
+	client := s.oidcHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -342,7 +355,20 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	client := &http.Client{Transport: s.oidcTransport, Timeout: 10 * time.Second}
+	if s.oidcTransport == nil {
+		if err := outbound.Check(disc.TokenEndpoint); err != nil {
+			http.Error(w, "OIDC token endpoint blocked by SSRF policy", http.StatusBadRequest)
+			return
+		}
+		if disc.UserinfoEndpoint != "" {
+			if err := outbound.Check(disc.UserinfoEndpoint); err != nil {
+				http.Error(w, "OIDC userinfo endpoint blocked by SSRF policy", http.StatusBadRequest)
+				return
+			}
+		}
+	}
+
+	client := s.oidcHTTPClient()
 	tResp, err := client.PostForm(disc.TokenEndpoint, form)
 	if err != nil {
 		http.Error(w, "Token exchange failed: "+err.Error(), http.StatusBadGateway)
@@ -439,7 +465,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "leadership changed during login")
 		return
 	}
-	token, _, err := s.authSvc.IssueSession(r.Context(), user, clientIP(r), r.UserAgent())
+	token, _, err := s.authSvc.IssueSession(r.Context(), user, s.clientIP(r), r.UserAgent())
 	if err != nil {
 		http.Error(w, "Failed to issue session: "+err.Error(), http.StatusForbidden)
 		return

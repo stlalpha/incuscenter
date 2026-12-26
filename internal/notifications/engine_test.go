@@ -35,6 +35,7 @@ func TestQuietHoursDeferral(t *testing.T) {
 }
 
 func TestDispatchHTTPConnectorsAndOutbox(t *testing.T) {
+	t.Setenv("INCUSCENTER_ALLOW_LOOPBACK_OUTBOUND", "true")
 	var hits int
 	var lastSig string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

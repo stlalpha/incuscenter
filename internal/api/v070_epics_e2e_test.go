@@ -391,6 +391,7 @@ func TestV070SDNVPCOpsAndK8sE2E(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}))
 		defer unhealthySrv.Close()
+		t.Setenv("INCUSCENTER_ALLOW_LOOPBACK_OUTBOUND", "true")
 
 		rrL7 := c.call(t, "POST", "sdn/l7-lb", map[string]any{
 			"name": "web-l7", "hostname": "app.example.com", "path_prefix": "/api", "health_path": "/healthz",

@@ -75,6 +75,7 @@ func parityOK(t *testing.T, w *httptest.ResponseRecorder) {
 }
 
 func TestParityFailoverRequiresConfirmedFencing(t *testing.T) {
+	t.Setenv("INCUSCENTER_ALLOW_LOOPBACK_OUTBOUND", "true")
 	var starts, requests, resets atomic.Int32
 	client := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "PUT" && r.URL.Path == "/1.0/instances/replica/state" {

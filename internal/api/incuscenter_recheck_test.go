@@ -29,6 +29,7 @@ import (
 )
 
 func TestRecheckPendingFence(t *testing.T) {
+	t.Setenv("INCUSCENTER_ALLOW_LOOPBACK_OUTBOUND", "true")
 	var starts, resets, reads atomic.Int32
 	c := paritySetup(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "PUT" && r.URL.Path == "/1.0/instances/replica/state" {
@@ -326,6 +327,7 @@ func TestRecheckProjectRestriction(t *testing.T) {
 }
 
 func TestRecheckProactive(t *testing.T) {
+	t.Setenv("INCUSCENTER_ALLOW_LOOPBACK_OUTBOUND", "true")
 	for _, tc := range []struct {
 		name    string
 		enabled bool

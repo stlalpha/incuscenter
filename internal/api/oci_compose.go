@@ -13,6 +13,7 @@ import (
 	"incuscenter/internal/compose"
 	"incuscenter/internal/crypto"
 	"incuscenter/internal/incus"
+	"incuscenter/internal/outbound"
 )
 
 // OCIRevisionRecord stores immutable provenance and readiness probe status for a deployed OCI app (RG07, BE05).
@@ -273,6 +274,10 @@ func (s *Server) handleProbeOCIRevision(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "no readiness probe URL configured for this application")
 		return
 	}
+	if err := outbound.Check(probeURL); err != nil {
+		writeError(w, http.StatusBadRequest, "probe URL blocked by SSRF policy: "+err.Error())
+		return
+	}
 
 	probeCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
@@ -281,7 +286,7 @@ func (s *Server) handleProbeOCIRevision(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := outbound.NewSafeClient(5 * time.Second)
 	now := time.Now().UTC()
 	status := "ready"
 	detail := ""

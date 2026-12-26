@@ -14,6 +14,7 @@ import (
 
 	"incuscenter/internal/collector"
 	"incuscenter/internal/crypto"
+	"incuscenter/internal/outbound"
 )
 
 // Rule defines an alert condition with duration hysteresis (AL04).
@@ -66,7 +67,7 @@ func (e *Evaluator) SetOnAlert(fn func(ctx context.Context, ev Event)) {
 func NewEvaluator(db *sql.DB) *Evaluator {
 	return &Evaluator{
 		db:     db,
-		http:   &http.Client{Timeout: 5 * time.Second},
+		http:   outbound.NewSafeClient(5 * time.Second),
 		breach: make(map[string]time.Time),
 	}
 }
@@ -343,6 +344,9 @@ func (e *Evaluator) processSignal(ctx context.Context, rule Rule, hostID, target
 }
 
 func (e *Evaluator) sendWebhook(url string, ev Event) {
+	if err := outbound.Check(url); err != nil {
+		return
+	}
 	body, err := json.Marshal(map[string]any{
 		"source": "incuscenter",
 		"event":  ev,
