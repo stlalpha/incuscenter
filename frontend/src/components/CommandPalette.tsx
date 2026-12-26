@@ -25,6 +25,7 @@ import {
   CornerDownLeft,
   Terminal,
   Sparkles,
+  Network,
 } from 'lucide-react';
 import type { HostSnapshot, Role } from '../types';
 import { api } from '../api';
@@ -51,6 +52,7 @@ interface CommandPaletteProps {
   onNavigate: (
     route:
       | { kind: 'overview' }
+      | { kind: 'architecture'; hostId?: string }
       | { kind: 'visualizer'; hostId?: string }
       | { kind: 'topology'; hostId?: string }
       | { kind: 'oci' }
@@ -128,6 +130,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         keywords: 'dashboard home summary overview',
         icon: <LayoutDashboard className="w-4 h-4 text-teal-600" />,
         run: () => onNavigate({ kind: 'overview' }),
+      },
+      {
+        id: 'nav:architecture',
+        label: 'Infrastructure Map (By Project / Workload)',
+        subtitle: '3-tier architecture diagram: Network Fabrics → Project Stacks → Cluster Nodes + Mermaid export',
+        group: 'Navigation',
+        keywords: 'infrastructure architecture diagram map projects stacks vlans phoenix mermaid',
+        icon: <Network className="w-4 h-4 text-[#22D3EE]" />,
+        run: () => onNavigate({ kind: 'architecture' }),
       },
       {
         id: 'nav:visualizer',

@@ -43,6 +43,9 @@ const TopologyView = lazy(() => import('./components/TopologyView').then((m) => 
 const ClusterVisualizer3D = lazy(() =>
   import('./components/ClusterVisualizer3D').then((m) => ({ default: m.ClusterVisualizer3D }))
 );
+const ArchitectureDiagram = lazy(() =>
+  import('./components/ArchitectureDiagram').then((m) => ({ default: m.ArchitectureDiagram }))
+);
 const OCIAppsView = lazy(() => import('./components/OCIAppsView').then((m) => ({ default: m.OCIAppsView })));
 const AlertsView = lazy(() => import('./components/AlertsView').then((m) => ({ default: m.AlertsView })));
 const ReplicationView = lazy(() => import('./components/ReplicationView').then((m) => ({ default: m.ReplicationView })));
@@ -58,6 +61,7 @@ type SidebarView = 'hosts' | 'workloads' | 'storage' | 'networks';
 type InstanceTab = 'summary' | 'monitor' | 'snapshots' | 'console' | 'files' | 'configure';
 type MainRoute =
   | { kind: 'overview' }
+  | { kind: 'architecture'; hostId?: string }
   | { kind: 'visualizer'; hostId?: string }
   | { kind: 'topology'; hostId?: string }
   | { kind: 'oci' }
@@ -78,6 +82,8 @@ function parseHashRoute(hash: string): MainRoute {
   const segs = pathPart.split('/').map((s) => decodeURIComponent(s));
   const qs = new URLSearchParams(queryPart || '');
   switch (segs[0]) {
+    case 'architecture':
+      return { kind: 'architecture', hostId: segs[1] || undefined };
     case 'visualizer':
       return { kind: 'visualizer', hostId: segs[1] || undefined };
     case 'topology':
@@ -118,6 +124,8 @@ function encodeHashRoute(r: MainRoute): string {
   switch (r.kind) {
     case 'overview':
       return '#/overview';
+    case 'architecture':
+      return r.hostId ? `#/architecture/${encodeURIComponent(r.hostId)}` : '#/architecture';
     case 'visualizer':
       return r.hostId ? `#/visualizer/${encodeURIComponent(r.hostId)}` : '#/visualizer';
     case 'topology':
@@ -657,6 +665,20 @@ export function App() {
               <span>Datacenter Overview</span>
             </button>
             <button
+              onClick={() => setRoute({ kind: 'architecture' })}
+              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded font-semibold cursor-pointer ${
+                route.kind === 'architecture' ? 'bg-teal-50 text-teal-900' : 'text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <NetworkIcon className="w-3.5 h-3.5 text-teal-600" />
+                <span>Infrastructure Map</span>
+              </span>
+              <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#FF7A1A]/15 text-[#FFA23A] border border-[#FF7A1A]/30">
+                STACKS
+              </span>
+            </button>
+            <button
               onClick={() => setRoute({ kind: 'visualizer' })}
               className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded font-semibold cursor-pointer ${
                 route.kind === 'visualizer' ? 'bg-teal-50 text-teal-900' : 'text-slate-700 hover:bg-slate-100'
@@ -1081,6 +1103,18 @@ export function App() {
           )}
 
           <Suspense fallback={<ViewFallback />}>
+          {route.kind === 'architecture' && (
+            <ArchitectureDiagram
+              snapshots={snapshots}
+              initialHostId={route.hostId}
+              userRole={user.role}
+              onRefresh={loadData}
+              onOpenInstance={(hostId, inst, tab) =>
+                setRoute({ kind: 'instance', hostId, project: inst.project, name: inst.name, tab })
+              }
+            />
+          )}
+
           {route.kind === 'visualizer' && (
             <ClusterVisualizer3D
               snapshots={snapshots}
