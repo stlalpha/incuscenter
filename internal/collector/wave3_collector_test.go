@@ -160,4 +160,11 @@ func TestCollector3NodeMemberResourcesPoolsAndCredMerge(t *testing.T) {
 	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM metric_samples_instance WHERE host_id = ?`, h3.ID).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("expected 1 instance metric row committed in tx, got count=%d err=%v", count, err)
 	}
+	latest, err := mgr.QueryLatestInstanceMetrics(ctx, h3.ID, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("QueryLatestInstanceMetrics failed: %v", err)
+	}
+	if len(latest) != 1 || latest[0].InstanceName != "vm-a" {
+		t.Fatalf("expected 1 latest instance metric for vm-a, got %+v", latest)
+	}
 }

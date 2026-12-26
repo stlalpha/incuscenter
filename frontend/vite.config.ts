@@ -12,6 +12,7 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
           if (id.includes('recharts') || id.includes('d3-')) return 'vendor-charts';
+          if (id.includes('three')) return 'vendor-three';
           if (id.includes('@xyflow/react')) return 'vendor-topology';
           if (id.includes('@xterm/')) return 'vendor-xterm';
           if (id.includes('spice-client')) return 'vendor-spice';

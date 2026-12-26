@@ -1357,6 +1357,67 @@ func (m *Manager) QueryInstanceMetrics(ctx context.Context, hostID, project, nam
 	return out, rows.Err()
 }
 
+// LatestInstanceMetric holds the most recent sampled telemetry point for a single instance.
+type LatestInstanceMetric struct {
+	Project       string   `json:"project"`
+	InstanceName  string   `json:"instance_name"`
+	WorkloadKind  string   `json:"workload_kind"`
+	Timestamp     int64    `json:"ts"`
+	CPUPct        *float64 `json:"cpu_pct"`
+	MemUsedBytes  *int64   `json:"mem_used_bytes"`
+	MemLimitBytes *int64   `json:"mem_limit_bytes"`
+	DiskReadIOPS  *float64 `json:"disk_read_iops"`
+	DiskWriteIOPS *float64 `json:"disk_write_iops"`
+	DiskReadBPS   *float64 `json:"disk_read_bps"`
+	DiskWriteBPS  *float64 `json:"disk_write_bps"`
+	NetRxBPS      *float64 `json:"net_rx_bps"`
+	NetTxBPS      *float64 `json:"net_tx_bps"`
+	RootUsedBytes *int64   `json:"root_used_bytes"`
+}
+
+// QueryLatestInstanceMetrics returns the newest telemetry sample per (project, instance_name)
+// for a host within the trailing window (default 5m) so fleet visualizers can render all
+// workloads in a single query without N+1 fanout.
+func (m *Manager) QueryLatestInstanceMetrics(ctx context.Context, hostID string, window time.Duration) ([]LatestInstanceMetric, error) {
+	if window <= 0 {
+		window = 5 * time.Minute
+	}
+	cutoff := time.Now().UTC().Add(-window).Unix()
+	rows, err := m.db.QueryContext(ctx, `
+		SELECT m.project, m.instance_name, m.workload_kind, m.ts,
+		       m.cpu_pct, m.mem_used_bytes, m.mem_limit_bytes,
+		       m.disk_read_iops, m.disk_write_iops, m.disk_read_bps, m.disk_write_bps,
+		       m.net_rx_bps, m.net_tx_bps, m.root_used_bytes
+		FROM metric_samples_instance m
+		JOIN (
+			SELECT project, instance_name, MAX(id) AS max_id
+			FROM metric_samples_instance
+			WHERE host_id = ? AND ts >= ?
+			GROUP BY project, instance_name
+		) latest ON m.id = latest.max_id
+		ORDER BY m.project ASC, m.instance_name ASC
+	`, hostID, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]LatestInstanceMetric, 0)
+	for rows.Next() {
+		var r LatestInstanceMetric
+		if err := rows.Scan(
+			&r.Project, &r.InstanceName, &r.WorkloadKind, &r.Timestamp,
+			&r.CPUPct, &r.MemUsedBytes, &r.MemLimitBytes,
+			&r.DiskReadIOPS, &r.DiskWriteIOPS, &r.DiskReadBPS, &r.DiskWriteBPS,
+			&r.NetRxBPS, &r.NetTxBPS, &r.RootUsedBytes,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (m *Manager) cleanupOldMetrics(ctx context.Context) {
 	cutoff := time.Now().UTC().Add(-m.metricRetention).Unix()
 	chunkDelete := func(table string) {

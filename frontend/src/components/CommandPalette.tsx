@@ -24,6 +24,7 @@ import {
   Clock,
   CornerDownLeft,
   Terminal,
+  Sparkles,
 } from 'lucide-react';
 import type { HostSnapshot, Role } from '../types';
 import { api } from '../api';
@@ -50,6 +51,7 @@ interface CommandPaletteProps {
   onNavigate: (
     route:
       | { kind: 'overview' }
+      | { kind: 'visualizer'; hostId?: string }
       | { kind: 'topology'; hostId?: string }
       | { kind: 'oci' }
       | { kind: 'replication' }
@@ -126,6 +128,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         keywords: 'dashboard home summary overview',
         icon: <LayoutDashboard className="w-4 h-4 text-teal-600" />,
         run: () => onNavigate({ kind: 'overview' }),
+      },
+      {
+        id: 'nav:visualizer',
+        label: '3D Cluster Forge',
+        subtitle: 'Interactive WebGL 3D cluster, live workload telemetry & traffic arcs',
+        group: 'Navigation',
+        keywords: '3d webgl forge visualizer cluster map telemetry embers noc',
+        icon: <Sparkles className="w-4 h-4 text-[#FF7A1A]" />,
+        run: () => onNavigate({ kind: 'visualizer' }),
       },
       {
         id: 'nav:topology',

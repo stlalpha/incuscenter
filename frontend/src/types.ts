@@ -259,6 +259,23 @@ export interface MetricPoint {
   storage_total_bytes?: number | null;
 }
 
+export interface LatestInstanceMetric {
+  project: string;
+  instance_name: string;
+  workload_kind: string;
+  ts: number;
+  cpu_pct: number | null;
+  mem_used_bytes: number | null;
+  mem_limit_bytes: number | null;
+  disk_read_iops: number | null;
+  disk_write_iops: number | null;
+  disk_read_bps: number | null;
+  disk_write_bps: number | null;
+  net_rx_bps: number | null;
+  net_tx_bps: number | null;
+  root_used_bytes: number | null;
+}
+
 export interface TaskRecord {
   id: string;
   request_id: string;

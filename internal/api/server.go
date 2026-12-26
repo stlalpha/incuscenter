@@ -246,6 +246,7 @@ func (s *Server) Handler() http.Handler {
 
 	// Metrics & tasks
 	mux.HandleFunc("GET /api/v1/hosts/{id}/metrics", s.authSvc.RequireRole(auth.RoleViewer, s.handleHostMetrics))
+	mux.HandleFunc("GET /api/v1/hosts/{id}/metrics/latest-instances", s.authSvc.RequireRole(auth.RoleViewer, s.handleLatestInstanceMetrics))
 	mux.HandleFunc("GET /api/v1/hosts/{id}/instances/{name}/metrics", s.authSvc.RequireRole(auth.RoleViewer, s.handleInstanceMetrics))
 	mux.HandleFunc("GET /api/v1/tasks", s.authSvc.RequireRole(auth.RoleViewer, s.handleListTasks))
 
@@ -1649,6 +1650,19 @@ func (s *Server) handleInstanceMetrics(w http.ResponseWriter, r *http.Request) {
 		"instance": name,
 		"range":    r.URL.Query().Get("range"),
 		"points":   points,
+	})
+}
+
+func (s *Server) handleLatestInstanceMetrics(w http.ResponseWriter, r *http.Request) {
+	hostID := r.PathValue("id")
+	items, err := s.collector.QueryLatestInstanceMetrics(r.Context(), hostID, 5*time.Minute)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"host_id":   hostID,
+		"instances": items,
 	})
 }
 

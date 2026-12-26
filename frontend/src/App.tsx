@@ -26,6 +26,7 @@ import {
   Building2,
   PanelLeftClose,
   PanelLeftOpen,
+  Sparkles,
 } from 'lucide-react';
 import { api, formatBytes, formatRelativeTime, UNAUTHORIZED_EVENT } from './api';
 import type { AlertEvent, HostSnapshot, Instance, TaskRecord, User } from './types';
@@ -39,6 +40,9 @@ const HostDetail = lazy(() => import('./components/HostDetail').then((m) => ({ d
 const InstanceDetail = lazy(() => import('./components/InstanceDetail').then((m) => ({ default: m.InstanceDetail })));
 const AdminViews = lazy(() => import('./components/AdminViews').then((m) => ({ default: m.AdminViews })));
 const TopologyView = lazy(() => import('./components/TopologyView').then((m) => ({ default: m.TopologyView })));
+const ClusterVisualizer3D = lazy(() =>
+  import('./components/ClusterVisualizer3D').then((m) => ({ default: m.ClusterVisualizer3D }))
+);
 const OCIAppsView = lazy(() => import('./components/OCIAppsView').then((m) => ({ default: m.OCIAppsView })));
 const AlertsView = lazy(() => import('./components/AlertsView').then((m) => ({ default: m.AlertsView })));
 const ReplicationView = lazy(() => import('./components/ReplicationView').then((m) => ({ default: m.ReplicationView })));
@@ -54,6 +58,7 @@ type SidebarView = 'hosts' | 'workloads' | 'storage' | 'networks';
 type InstanceTab = 'summary' | 'monitor' | 'snapshots' | 'console' | 'files' | 'configure';
 type MainRoute =
   | { kind: 'overview' }
+  | { kind: 'visualizer'; hostId?: string }
   | { kind: 'topology'; hostId?: string }
   | { kind: 'oci' }
   | { kind: 'replication' }
@@ -73,6 +78,8 @@ function parseHashRoute(hash: string): MainRoute {
   const segs = pathPart.split('/').map((s) => decodeURIComponent(s));
   const qs = new URLSearchParams(queryPart || '');
   switch (segs[0]) {
+    case 'visualizer':
+      return { kind: 'visualizer', hostId: segs[1] || undefined };
     case 'topology':
       return { kind: 'topology', hostId: segs[1] || undefined };
     case 'oci':
@@ -111,6 +118,8 @@ function encodeHashRoute(r: MainRoute): string {
   switch (r.kind) {
     case 'overview':
       return '#/overview';
+    case 'visualizer':
+      return r.hostId ? `#/visualizer/${encodeURIComponent(r.hostId)}` : '#/visualizer';
     case 'topology':
       return r.hostId ? `#/topology/${encodeURIComponent(r.hostId)}` : '#/topology';
     case 'oci':
@@ -648,6 +657,20 @@ export function App() {
               <span>Datacenter Overview</span>
             </button>
             <button
+              onClick={() => setRoute({ kind: 'visualizer' })}
+              className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded font-semibold cursor-pointer ${
+                route.kind === 'visualizer' ? 'bg-teal-50 text-teal-900' : 'text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <Sparkles className="w-3.5 h-3.5 text-teal-600" />
+                <span>3D Cluster Forge</span>
+              </span>
+              <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#22D3EE]/15 text-[#22D3EE] border border-[#22D3EE]/30">
+                3D
+              </span>
+            </button>
+            <button
               onClick={() => setRoute({ kind: 'topology' })}
               className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded font-semibold cursor-pointer ${
                 route.kind === 'topology' ? 'bg-teal-50 text-teal-900' : 'text-slate-700 hover:bg-slate-100'
@@ -1058,6 +1081,18 @@ export function App() {
           )}
 
           <Suspense fallback={<ViewFallback />}>
+          {route.kind === 'visualizer' && (
+            <ClusterVisualizer3D
+              snapshots={snapshots}
+              initialHostId={route.hostId}
+              userRole={user.role}
+              onRefresh={loadData}
+              onOpenInstance={(hostId, inst, tab) =>
+                setRoute({ kind: 'instance', hostId, project: inst.project, name: inst.name, tab })
+              }
+            />
+          )}
+
           {route.kind === 'topology' && (
             <TopologyView
               snapshots={snapshots}

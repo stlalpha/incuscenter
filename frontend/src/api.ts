@@ -231,6 +231,11 @@ export const api = {
       `/api/v1/hosts/${encodeURIComponent(hostId)}/metrics?range=${encodeURIComponent(range)}`
     ),
 
+  latestInstanceMetrics: (hostId: string) =>
+    request<{ host_id: string; instances: import('./types').LatestInstanceMetric[] }>(
+      `/api/v1/hosts/${encodeURIComponent(hostId)}/metrics/latest-instances`
+    ),
+
   instanceMetrics: (hostId: string, name: string, project: string, range: string) =>
     request<{ points: MetricPoint[] }>(
       `/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(name)}/metrics?project=${encodeURIComponent(project)}&range=${encodeURIComponent(range)}`
