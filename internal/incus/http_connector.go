@@ -30,6 +30,9 @@ var ErrConflict = errors.New("configuration conflict: resource was modified conc
 // ErrProtected is returned when attempting to delete a protected instance (VM10).
 var ErrProtected = errors.New("instance is protected against deletion (security.protection.delete=true)")
 
+// systemCertPoolFunc allows tests to inject a custom root CA pool for system-CA verification.
+var systemCertPoolFunc = x509.SystemCertPool
+
 // HTTPConnector communicates with a live Incus daemon over SSH Unix-socket or mTLS HTTPS.
 type HTTPConnector struct {
 	host          HostRecord
@@ -275,9 +278,18 @@ func (c *HTTPConnector) initTransport(allowUnpinned bool, observedFP *string) er
 		c.baseURL = endpoint
 		c.activeBaseURL = endpoint
 
+		var endpointHost string
+		if parsed, err := url.Parse(endpoint); err == nil {
+			endpointHost = strings.TrimSpace(parsed.Hostname())
+		}
+		isDNSEndpoint := endpointHost != "" && net.ParseIP(endpointHost) == nil
+
 		tlsCfg := &tls.Config{
 			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: true, // Verified explicitly via VerifyPeerCertificate pinning (SE01).
+			InsecureSkipVerify: true, // Verified explicitly via VerifyPeerCertificate (pinning or system-CA chain).
+		}
+		if isDNSEndpoint {
+			tlsCfg.ServerName = endpointHost
 		}
 		if c.creds.ClientCertPEM != "" && c.creds.ClientKeyPEM != "" {
 			cert, err := tls.X509KeyPair([]byte(c.creds.ClientCertPEM), []byte(c.creds.ClientKeyPEM))
@@ -333,6 +345,34 @@ func (c *HTTPConnector) initTransport(allowUnpinned bool, observedFP *string) er
 			if len(allowedFPs) == 0 {
 				if allowUnpinned {
 					return nil
+				}
+				if isDNSEndpoint {
+					certs := make([]*x509.Certificate, 0, len(rawCerts))
+					for _, raw := range rawCerts {
+						cert, err := x509.ParseCertificate(raw)
+						if err != nil {
+							return fmt.Errorf("parse peer TLS certificate: %w", err)
+						}
+						certs = append(certs, cert)
+					}
+					roots, err := systemCertPoolFunc()
+					if err != nil || roots == nil {
+						return fmt.Errorf("load system root CAs for %q: %w", endpointHost, err)
+					}
+					intermediates := x509.NewCertPool()
+					for _, ic := range certs[1:] {
+						intermediates.AddCert(ic)
+					}
+					_, verifyErr := certs[0].Verify(x509.VerifyOptions{
+						DNSName:       endpointHost,
+						Roots:         roots,
+						Intermediates: intermediates,
+						KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+					})
+					if verifyErr == nil {
+						return nil
+					}
+					return fmt.Errorf("TLS certificate is not pinned and failed system CA verification for %q (observed %s): %w", endpointHost, fp, verifyErr)
 				}
 				return fmt.Errorf("TLS certificate fingerprint is not pinned (observed %s)", fp)
 			}

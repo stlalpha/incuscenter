@@ -239,3 +239,92 @@ func TestDualPinTLSRotationAndCertExpiryWarnings(t *testing.T) {
 		t.Fatalf("expected <30d expiry warning, got %v", warnings)
 	}
 }
+
+func TestSystemCATLSVerificationForDNSEndpoints(t *testing.T) {
+	now := time.Now().UTC()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(100),
+		Subject:               pkix.Name{CommonName: "Test Root CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(101),
+		Subject:      pkix.Name{CommonName: "incus.example.internal"},
+		DNSNames:     []string{"incus.example.internal", "node3.example.internal"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+	prevPoolFn := systemCertPoolFunc
+	systemCertPoolFunc = func() (*x509.CertPool, error) { return pool, nil }
+	defer func() { systemCertPoolFunc = prevPoolFn }()
+
+	// 1. Unpinned DNS endpoint with valid CA-signed cert matching DNSName must succeed.
+	c, err := NewHTTPConnector(HostRecord{
+		TransportType: TransportMTLS,
+		Endpoint:      "https://incus.example.internal:8443",
+	}, HostCredentials{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := c.client.Transport.(*http.Transport)
+	if tr.TLSClientConfig.ServerName != "incus.example.internal" {
+		t.Fatalf("expected ServerName=incus.example.internal, got %q", tr.TLSClientConfig.ServerName)
+	}
+	if err := tr.TLSClientConfig.VerifyPeerCertificate([][]byte{leafDER}, nil); err != nil {
+		t.Fatalf("expected system-CA verification to accept valid DNS cert: %v", err)
+	}
+
+	// 2. Unpinned DNS endpoint with mismatched hostname must fail.
+	cBadHost, err := NewHTTPConnector(HostRecord{
+		TransportType: TransportMTLS,
+		Endpoint:      "https://wrong-host.example.com:8443",
+	}, HostCredentials{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cBadHost.client.Transport.(*http.Transport).TLSClientConfig.VerifyPeerCertificate([][]byte{leafDER}, nil); err == nil {
+		t.Fatalf("expected system-CA verification to reject mismatched DNSName")
+	}
+
+	// 3. Unpinned raw-IP endpoint must still require explicit fingerprint pinning.
+	cIP, err := NewHTTPConnector(HostRecord{
+		TransportType: TransportMTLS,
+		Endpoint:      "https://192.168.6.61:8443",
+	}, HostCredentials{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cIP.client.Transport.(*http.Transport).TLSClientConfig.VerifyPeerCertificate([][]byte{leafDER}, nil); err == nil {
+		t.Fatalf("expected unpinned raw-IP endpoint to be rejected")
+	}
+}
