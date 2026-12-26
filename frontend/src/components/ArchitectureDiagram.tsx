@@ -6,7 +6,9 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  GitFork,
   HardDrive,
+  LayoutGrid,
   Layers,
   Monitor,
   Network as NetworkIcon,
@@ -22,6 +24,12 @@ import {
 } from 'lucide-react';
 import { api, formatBytes } from '../api';
 import type { HostSnapshot, Instance, LatestInstanceMetric, Role } from '../types';
+import {
+  InfraGraphCanvas,
+  type DiagramFabric,
+  type DiagramGroup,
+  type DiagramMember,
+} from './InfraGraphCanvas';
 
 interface ArchitectureDiagramProps {
   snapshots: HostSnapshot[];
@@ -33,6 +41,7 @@ interface ArchitectureDiagramProps {
 
 type GroupByMode = 'stack' | 'member' | 'network';
 type StatusFilter = 'all' | 'running' | 'stopped';
+type ViewMode = 'diagram' | 'cards';
 
 interface ProxyEndpoint {
   name: string;
@@ -367,6 +376,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
   onOpenInstance,
 }) => {
   const [selectedHostId, setSelectedHostId] = useState<string>(initialHostId || snapshots[0]?.host.id || '');
+  const [viewMode, setViewMode] = useState<ViewMode>('diagram');
   const [groupBy, setGroupBy] = useState<GroupByMode>('stack');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchTerm, setSearchTerm] = useState('');
@@ -699,6 +709,58 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
 
   const runningTotal = workloads.filter((w) => w.isRunning).length;
 
+  const diagramProps = useMemo(() => {
+    const dFabrics: DiagramFabric[] = fabrics.map((f) => ({
+      id: f.id,
+      label: f.label,
+      kind: f.kind,
+      cidr: f.cidr,
+      accent: f.accent,
+      workloadKeys: f.workloads.map((w) => w.key),
+    }));
+    const dGroups: DiagramGroup[] = groups.map((g) => ({
+      id: g.id,
+      title: g.title,
+      subtitle: g.subtitle,
+      accent: g.accent,
+      fabrics: g.fabrics,
+      members: g.members,
+      runningCount: g.runningCount,
+      totalRam: g.totalRam,
+      totalCpu: g.totalCpu,
+      workloads: g.workloads.map((w) => ({
+        key: w.key,
+        name: w.inst.name,
+        kind: w.inst.workload_kind,
+        status: w.inst.status,
+        isRunning: w.isRunning,
+        member: w.member,
+        stackId: w.stackId,
+        stackName: w.stackName,
+        primaryIP: w.primaryIP,
+        allIPs: w.allIPs,
+        nics: w.nics,
+        proxies: w.proxies,
+        cpuPct: w.cpuPct,
+        memUsed: w.memUsed,
+      })),
+    }));
+    const dMembers: DiagramMember[] = members.map((m) => ({
+      name: m.name,
+      isLeader: m.isLeader,
+      status: m.status,
+      url: m.url,
+      cpuTotal: m.cpuTotal,
+      memUsed: m.memUsed,
+      memTotal: m.memTotal,
+      storageUsed: m.storageUsed,
+      storageTotal: m.storageTotal,
+      workloadCount: m.workloads.length,
+      runningCount: m.workloads.filter((w) => w.isRunning).length,
+    }));
+    return { fabrics: dFabrics, groups: dGroups, members: dMembers };
+  }, [fabrics, groups, members]);
+
   return (
     <div className="relative space-y-4">
       {/* Header & Controls Bar */}
@@ -738,6 +800,30 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
                 ))}
               </select>
             )}
+
+            {/* Diagram vs Cards Switcher */}
+            <div className="flex items-center bg-[#13181D] border border-slate-700/70 rounded-lg p-0.5">
+              <button
+                onClick={() => setViewMode('diagram')}
+                className={`px-2.5 py-1 rounded text-[11px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                  viewMode === 'diagram'
+                    ? 'bg-[#22D3EE] text-[#061318] font-bold'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <GitFork className="w-3 h-3" /> Diagram
+              </button>
+              <button
+                onClick={() => setViewMode('cards')}
+                className={`px-2.5 py-1 rounded text-[11px] font-medium flex items-center gap-1 transition cursor-pointer ${
+                  viewMode === 'cards'
+                    ? 'bg-[#22D3EE] text-[#061318] font-bold'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                <LayoutGrid className="w-3 h-3" /> Cards
+              </button>
+            </div>
 
             {/* Group-By Switcher */}
             <div className="flex items-center bg-[#13181D] border border-slate-700/70 rounded-lg p-0.5">
@@ -845,6 +931,16 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
         )}
       </div>
 
+      {viewMode === 'diagram' ? (
+        <InfraGraphCanvas
+          fabrics={diagramProps.fabrics}
+          groups={diagramProps.groups}
+          members={diagramProps.members}
+          selectedWorkloadKey={selectedKey}
+          onSelectWorkload={(k) => setSelectedKey(k)}
+        />
+      ) : (
+      <>
       {/* TIER 1: NETWORK & INGRESS FABRICS */}
       <section className="space-y-2">
         <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em] text-slate-400">
@@ -1115,6 +1211,8 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
           })}
         </div>
       </section>
+      </>
+      )}
 
       {/* Workload Inspector Drawer */}
       {selectedWorkload && (
