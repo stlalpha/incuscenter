@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -31,12 +32,146 @@ var ErrProtected = errors.New("instance is protected against deletion (security.
 
 // HTTPConnector communicates with a live Incus daemon over SSH Unix-socket or mTLS HTTPS.
 type HTTPConnector struct {
-	host      HostRecord
-	creds     HostCredentials
-	baseURL   string
-	client    *http.Client
-	sshMu     sync.Mutex
-	sshClient *ssh.Client
+	host          HostRecord
+	creds         HostCredentials
+	baseURL       string
+	urlMu         sync.RWMutex
+	activeBaseURL string
+	memberURLs    []string
+	client        *http.Client
+	sshMu         sync.Mutex
+	sshClient     *ssh.Client
+}
+
+// currentBaseURL returns the currently active base URL (primary or failed-over cluster member).
+func (c *HTTPConnector) currentBaseURL() string {
+	c.urlMu.RLock()
+	defer c.urlMu.RUnlock()
+	if c.activeBaseURL != "" {
+		return c.activeBaseURL
+	}
+	return c.baseURL
+}
+
+func (c *HTTPConnector) setActiveBaseURL(u string) {
+	u = strings.TrimRight(strings.TrimSpace(u), "/")
+	if u == "" {
+		return
+	}
+	c.urlMu.Lock()
+	c.activeBaseURL = u
+	c.urlMu.Unlock()
+}
+
+// UpdateClusterEndpoints caches cluster member URLs for automatic multi-member failover on mTLS hosts.
+func (c *HTTPConnector) UpdateClusterEndpoints(urls []string) {
+	if c.host.TransportType != TransportMTLS {
+		return
+	}
+	seen := map[string]bool{}
+	var clean []string
+	add := func(raw string) {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" {
+			return
+		}
+		if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
+			u = "https://" + u
+		}
+		if !seen[u] {
+			seen[u] = true
+			clean = append(clean, u)
+		}
+	}
+	add(c.baseURL)
+	for _, u := range urls {
+		add(u)
+	}
+	c.urlMu.Lock()
+	c.memberURLs = clean
+	if c.activeBaseURL == "" {
+		c.activeBaseURL = c.baseURL
+	}
+	c.urlMu.Unlock()
+}
+
+// candidateBaseURLs returns the active base URL first, followed by remaining cluster member URLs.
+func (c *HTTPConnector) candidateBaseURLs() []string {
+	c.urlMu.RLock()
+	active := c.activeBaseURL
+	if active == "" {
+		active = c.baseURL
+	}
+	members := append([]string(nil), c.memberURLs...)
+	c.urlMu.RUnlock()
+
+	if c.host.TransportType != TransportMTLS || len(members) == 0 {
+		return []string{active}
+	}
+	out := make([]string, 0, len(members)+1)
+	seen := map[string]bool{}
+	if active != "" {
+		out = append(out, active)
+		seen[active] = true
+	}
+	for _, u := range members {
+		if u != "" && !seen[u] {
+			out = append(out, u)
+			seen[u] = true
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, c.baseURL)
+	}
+	return out
+}
+
+// streamClient returns an *http.Client cloning the connector's transport with ResponseHeaderTimeout=0
+// and Timeout=0 so large image/ISO/backup uploads and exports never time out waiting for headers.
+func (c *HTTPConnector) streamClient() *http.Client {
+	if tr, ok := c.client.Transport.(*http.Transport); ok {
+		cloned := tr.Clone()
+		cloned.ResponseHeaderTimeout = 0
+		return &http.Client{Transport: cloned, Timeout: 0}
+	}
+	return &http.Client{Transport: c.client.Transport, Timeout: 0}
+}
+
+// CertExpiryWarnings inspects configured mTLS client/server PEM certificates and returns
+// human-readable warnings when any certificate expires within 30 days (or is already expired).
+func (c *HTTPConnector) CertExpiryWarnings(now time.Time) []string {
+	var warnings []string
+	checkPEM := func(label, raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		rest := []byte(raw)
+		for len(rest) > 0 {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if block.Type != "CERTIFICATE" {
+				continue
+			}
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				continue
+			}
+			remaining := cert.NotAfter.Sub(now)
+			if remaining <= 0 {
+				warnings = append(warnings, fmt.Sprintf("%s certificate (%s) EXPIRED on %s", label, cert.Subject.CommonName, cert.NotAfter.UTC().Format(time.RFC3339)))
+			} else if remaining < 30*24*time.Hour {
+				days := int(remaining.Hours() / 24)
+				warnings = append(warnings, fmt.Sprintf("%s certificate (%s) expires in %d days (%s)", label, cert.Subject.CommonName, days, cert.NotAfter.UTC().Format("2006-01-02")))
+			}
+		}
+	}
+	checkPEM("mTLS client", c.creds.ClientCertPEM)
+	checkPEM("mTLS server", c.creds.ServerCertPEM)
+	return warnings
 }
 
 // ProbeResult reports connection test details including observed SSH/TLS fingerprints.
@@ -134,10 +269,11 @@ func (c *HTTPConnector) initTransport(allowUnpinned bool, observedFP *string) er
 
 	case TransportMTLS:
 		endpoint := strings.TrimRight(c.host.Endpoint, "/")
-		if !strings.HasPrefix(endpoint, "https://") {
+		if !strings.HasPrefix(endpoint, "https://") && !strings.HasPrefix(endpoint, "http://") {
 			endpoint = "https://" + endpoint
 		}
 		c.baseURL = endpoint
+		c.activeBaseURL = endpoint
 
 		tlsCfg := &tls.Config{
 			MinVersion:         tls.VersionTLS12,
@@ -150,11 +286,41 @@ func (c *HTTPConnector) initTransport(allowUnpinned bool, observedFP *string) er
 			}
 			tlsCfg.Certificates = []tls.Certificate{cert}
 		}
+		var pinnedServerPEMFPs []string
 		if c.creds.ServerCertPEM != "" {
 			pool := x509.NewCertPool()
 			pool.AppendCertsFromPEM([]byte(c.creds.ServerCertPEM))
 			tlsCfg.RootCAs = pool
+			rest := []byte(c.creds.ServerCertPEM)
+			for len(rest) > 0 {
+				var blk *pem.Block
+				blk, rest = pem.Decode(rest)
+				if blk == nil {
+					break
+				}
+				if blk.Type == "CERTIFICATE" {
+					sum := sha256.Sum256(blk.Bytes)
+					pinnedServerPEMFPs = append(pinnedServerPEMFPs, hex.EncodeToString(sum[:]))
+				}
+			}
 		}
+		normFP := func(s string) string {
+			s = strings.ToLower(strings.TrimSpace(s))
+			s = strings.TrimPrefix(s, "sha256:")
+			s = strings.ReplaceAll(s, ":", "")
+			return s
+		}
+		// Support dual-pin rotation via comma/semicolon/whitespace separated fingerprints plus ServerCertPEM.
+		var allowedFPs []string
+		for _, tok := range strings.FieldsFunc(c.host.TLSCertFingerprint, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n'
+		}) {
+			if n := normFP(tok); n != "" {
+				allowedFPs = append(allowedFPs, n)
+			}
+		}
+		allowedFPs = append(allowedFPs, pinnedServerPEMFPs...)
+
 		tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 {
 				return errors.New("server presented no TLS certificate")
@@ -164,29 +330,30 @@ func (c *HTTPConnector) initTransport(allowUnpinned bool, observedFP *string) er
 			if observedFP != nil {
 				*observedFP = fp
 			}
-			expected := strings.TrimSpace(c.host.TLSCertFingerprint)
-			if expected == "" {
+			if len(allowedFPs) == 0 {
 				if allowUnpinned {
 					return nil
 				}
 				return fmt.Errorf("TLS certificate fingerprint is not pinned (observed %s)", fp)
 			}
-			normFP := func(s string) string {
-				s = strings.ToLower(strings.TrimSpace(s))
-				s = strings.TrimPrefix(s, "sha256:")
-				s = strings.ReplaceAll(s, ":", "")
-				return s
+			gotNorm := normFP(fp)
+			for _, want := range allowedFPs {
+				if gotNorm == want {
+					return nil
+				}
 			}
-			if normFP(expected) != normFP(fp) {
-				return fmt.Errorf("TLS certificate fingerprint mismatch: expected %s, got %s", expected, fp)
-			}
-			return nil
+			return fmt.Errorf("TLS certificate fingerprint mismatch: expected one of %q, got %s", c.host.TLSCertFingerprint, fp)
 		}
 
 		transport := &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
 			TLSClientConfig:       tlsCfg,
-			MaxIdleConns:          8,
-			IdleConnTimeout:       60 * time.Second,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
 			ResponseHeaderTimeout: 20 * time.Second,
 		}
 		c.client = &http.Client{Transport: transport, Timeout: 30 * time.Second}
@@ -322,69 +489,103 @@ type incusEnvelope struct {
 }
 
 func (c *HTTPConnector) doJSON(ctx context.Context, method, path string, body any, ifMatch string, out any) (string, *Operation, error) {
-	var bodyReader io.Reader
+	var bodyBytes []byte
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			return "", nil, err
 		}
-		bodyReader = bytes.NewReader(b)
+		bodyBytes = b
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
-	if err != nil {
-		return "", nil, err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if ifMatch != "" {
-		req.Header.Set("If-Match", ifMatch)
-	}
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return "", nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusPreconditionFailed {
-		return "", nil, ErrConflict
-	}
-
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", nil, err
-	}
-
-	var env incusEnvelope
-	if err := json.Unmarshal(raw, &env); err != nil {
-		if resp.StatusCode >= 400 {
-			return "", nil, fmt.Errorf("incus HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	candidates := c.candidateBaseURLs()
+	var lastErr error
+	for idx, base := range candidates {
+		var bodyReader io.Reader
+		if bodyBytes != nil {
+			bodyReader = bytes.NewReader(bodyBytes)
 		}
-		return "", nil, fmt.Errorf("decode incus response: %w", err)
-	}
-	if env.Type == "error" || resp.StatusCode >= 400 {
-		return "", nil, fmt.Errorf("incus API error (%d): %s", env.ErrorCode, env.Error)
-	}
-
-	etag := resp.Header.Get("ETag")
-	if env.Type == "async" {
-		var op Operation
-		_ = json.Unmarshal(env.Metadata, &op)
-		if op.ID == "" && env.Operation != "" {
-			parts := strings.Split(strings.TrimRight(env.Operation, "/"), "/")
-			op.ID = parts[len(parts)-1]
+		req, err := http.NewRequestWithContext(ctx, method, base+path, bodyReader)
+		if err != nil {
+			return "", nil, err
 		}
-		return etag, &op, nil
-	}
-
-	if out != nil && len(env.Metadata) > 0 {
-		if err := json.Unmarshal(env.Metadata, out); err != nil {
-			return etag, nil, fmt.Errorf("decode metadata: %w", err)
+		if bodyBytes != nil {
+			req.Header.Set("Content-Type", "application/json")
 		}
+		if ifMatch != "" {
+			req.Header.Set("If-Match", ifMatch)
+		}
+
+		resp, err := c.client.Do(req)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return "", nil, err
+			}
+			if idx+1 < len(candidates) {
+				continue
+			}
+			return "", nil, err
+		}
+
+		// Only fail over on 502/503/504 when NOT querying a specific ?target=<member>,
+		// because a 502/503 on ?target=<member> means that targeted member is down, not our API endpoint.
+		hasTargetParam := strings.Contains(path, "target=")
+		if !hasTargetParam && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout) && idx+1 < len(candidates) {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("incus HTTP %d from %s: %s", resp.StatusCode, base, strings.TrimSpace(string(raw)))
+			continue
+		}
+
+		if idx > 0 {
+			c.setActiveBaseURL(base)
+		}
+
+		if resp.StatusCode == http.StatusPreconditionFailed {
+			_ = resp.Body.Close()
+			return "", nil, ErrConflict
+		}
+
+		raw, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return "", nil, err
+		}
+
+		var env incusEnvelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			if resp.StatusCode >= 400 {
+				return "", nil, fmt.Errorf("incus HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+			}
+			return "", nil, fmt.Errorf("decode incus response: %w", err)
+		}
+		if env.Type == "error" || resp.StatusCode >= 400 {
+			return "", nil, fmt.Errorf("incus API error (%d): %s", env.ErrorCode, env.Error)
+		}
+
+		etag := resp.Header.Get("ETag")
+		if env.Type == "async" {
+			var op Operation
+			_ = json.Unmarshal(env.Metadata, &op)
+			if op.ID == "" && env.Operation != "" {
+				parts := strings.Split(strings.TrimRight(env.Operation, "/"), "/")
+				op.ID = parts[len(parts)-1]
+			}
+			return etag, &op, nil
+		}
+
+		if out != nil && len(env.Metadata) > 0 {
+			if err := json.Unmarshal(env.Metadata, out); err != nil {
+				return etag, nil, fmt.Errorf("decode metadata: %w", err)
+			}
+		}
+		return etag, nil, nil
 	}
-	return etag, nil, nil
+	if lastErr != nil {
+		return "", nil, lastErr
+	}
+	return "", nil, errors.New("no Incus cluster endpoints available")
 }
 
 func (c *HTTPConnector) GetServerInfo(ctx context.Context) (*ServerInfo, error) {
@@ -821,8 +1022,9 @@ func (c *HTTPConnector) UpdateInstanceConfig(ctx context.Context, project, name 
 		return nil, err
 	}
 	if op != nil && op.ID != "" {
-		// Wait briefly for synchronous completion.
-		_, _ = c.GetOperation(ctx, op.ID)
+		if _, wErr := c.WaitOperation(ctx, op.ID); wErr != nil {
+			return nil, fmt.Errorf("update instance config operation failed: %w", wErr)
+		}
 	}
 	return c.GetInstance(ctx, project, name)
 }
@@ -966,29 +1168,19 @@ func (c *HTTPConnector) OpenExecWebSockets(ctx context.Context, project, name st
 		return nil, nil, op.ID, errors.New("missing fd 0 websocket secret in exec operation")
 	}
 
-	wsBase := strings.Replace(c.baseURL, "https://", "wss://", 1)
-	wsBase = strings.Replace(wsBase, "http://", "ws://", 1)
-
-	dialer := websocket.Dialer{
-		HandshakeTimeout: 10 * time.Second,
-	}
-	if tr, ok := c.client.Transport.(*http.Transport); ok {
-		dialer.NetDialContext = tr.DialContext
-		dialer.TLSClientConfig = tr.TLSClientConfig
-	}
-
-	ioURL := fmt.Sprintf("%s/1.0/operations/%s/websocket?secret=%s", wsBase, url.PathEscape(op.ID), url.QueryEscape(secretIO))
-	ioConn, _, err := dialer.DialContext(ctx, ioURL, nil)
+	ioConn, err := c.DialOperationWebSocket(ctx, op.ID, secretIO)
 	if err != nil {
 		return nil, nil, op.ID, fmt.Errorf("dial exec I/O websocket: %w", err)
 	}
 
 	var ctrlConn *websocket.Conn
 	if secretCtrl != "" {
-		ctrlURL := fmt.Sprintf("%s/1.0/operations/%s/websocket?secret=%s", wsBase, url.PathEscape(op.ID), url.QueryEscape(secretCtrl))
-		if cc, _, err := dialer.DialContext(ctx, ctrlURL, nil); err == nil {
-			ctrlConn = cc
+		cc, cErr := c.DialOperationWebSocket(ctx, op.ID, secretCtrl)
+		if cErr != nil {
+			_ = ioConn.Close()
+			return nil, nil, op.ID, fmt.Errorf("dial exec control websocket: %w", cErr)
 		}
+		ctrlConn = cc
 	}
 	return ioConn, ctrlConn, op.ID, nil
 }
@@ -1024,7 +1216,7 @@ func (c *HTTPConnector) StoragePoolsOn(ctx context.Context, member string) ([]St
 }
 
 func (c *HTTPConnector) ListStorageVolumes(ctx context.Context, pool string) ([]StorageVolume, error) {
-	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes?recursion=1", url.PathEscape(pool))
+	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes?recursion=1&all-projects=true", url.PathEscape(pool))
 	var vols []StorageVolume
 	if _, _, err := c.doJSON(ctx, http.MethodGet, p, nil, "", &vols); err != nil {
 		return nil, err
@@ -1038,13 +1230,12 @@ func (c *HTTPConnector) ListStorageVolumes(ctx context.Context, pool string) ([]
 				vols[i].QuotaBytes = &b
 			}
 		}
-		if (vols[i].Type == "custom" || vols[i].Type == "container" || vols[i].Type == "virtual-machine") && !strings.Contains(vols[i].Name, "/") {
+		// Only fetch /state for custom volumes (instance root volumes backfill usage from instance state).
+		if vols[i].Type == "custom" && !strings.Contains(vols[i].Name, "/") {
 			fetchIdx = append(fetchIdx, i)
 		}
 	}
 
-	// Fetch /state concurrently with a small bounded worker pool so hosts with
-	// 40+ volumes over WAN SSH complete in <1s without starving the poll cycle.
 	const maxWorkers = 6
 	sem := make(chan struct{}, maxWorkers)
 	var wg sync.WaitGroup
@@ -1069,8 +1260,15 @@ func (c *HTTPConnector) ListStorageVolumes(ctx context.Context, pool string) ([]
 			}
 			stPath := fmt.Sprintf("/1.0/storage-pools/%s/volumes/%s/%s/state",
 				url.PathEscape(pool), url.PathEscape(vols[i].Type), url.PathEscape(vols[i].Name))
+			q := url.Values{}
 			if vols[i].Project != "" && vols[i].Project != "default" {
-				stPath += "?project=" + url.QueryEscape(vols[i].Project)
+				q.Set("project", vols[i].Project)
+			}
+			if vols[i].Location != "" && vols[i].Location != "none" {
+				q.Set("target", vols[i].Location)
+			}
+			if encoded := q.Encode(); encoded != "" {
+				stPath += "?" + encoded
 			}
 			if _, _, err := c.doJSON(callCtx, http.MethodGet, stPath, nil, "", &st); err == nil {
 				if st.Usage.Used != nil {
@@ -1114,27 +1312,49 @@ func (c *HTTPConnector) GetMetricsRaw(ctx context.Context) (string, error) {
 
 // GetMetricsRawForTarget fetches /1.0/metrics, optionally scoped to a specific cluster member via ?target=.
 func (c *HTTPConnector) GetMetricsRawForTarget(ctx context.Context, target string) (string, error) {
-	endpoint := c.baseURL + "/1.0/metrics"
+	p := "/1.0/metrics"
 	if t := strings.TrimSpace(target); t != "" {
-		endpoint += "?target=" + url.QueryEscape(t)
+		p += "?target=" + url.QueryEscape(t)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return "", err
+	candidates := c.candidateBaseURLs()
+	var lastErr error
+	for idx, base := range candidates {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+p, nil)
+		if err != nil {
+			return "", err
+		}
+		resp, err := c.client.Do(req)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return "", err
+			}
+			if idx+1 < len(candidates) {
+				continue
+			}
+			return "", err
+		}
+		b, rErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if strings.TrimSpace(target) == "" && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout) && idx+1 < len(candidates) {
+			lastErr = fmt.Errorf("metrics endpoint HTTP %d from %s", resp.StatusCode, base)
+			continue
+		}
+		if idx > 0 {
+			c.setActiveBaseURL(base)
+		}
+		if rErr != nil {
+			return "", rErr
+		}
+		if resp.StatusCode >= 400 {
+			return "", fmt.Errorf("metrics endpoint HTTP %d", resp.StatusCode)
+		}
+		return string(b), nil
 	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return "", err
+	if lastErr != nil {
+		return "", lastErr
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("metrics endpoint HTTP %d", resp.StatusCode)
-	}
-	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
+	return "", errors.New("no Incus endpoints available for metrics")
 }
 
 func (c *HTTPConnector) GetOperation(ctx context.Context, id string) (*Operation, error) {
@@ -1343,8 +1563,8 @@ func (c *HTTPConnector) DownloadVolumeBackup(ctx context.Context, project, pool,
 	}
 	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom/%s/backups/%s/export?project=%s",
 		url.PathEscape(pool), url.PathEscape(name), url.PathEscape(backupName), url.QueryEscape(project))
-	streamClient := &http.Client{Transport: c.client.Transport}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+p, nil)
+	streamClient := c.streamClient()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.currentBaseURL()+p, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1370,20 +1590,31 @@ func (c *HTTPConnector) DeleteVolumeBackup(ctx context.Context, project, pool, n
 	return op, err
 }
 
-// SubscribeEvents opens a live WebSocket to /1.0/events?type=operation,lifecycle (OB05, AU04).
+// SubscribeEvents opens a live WebSocket to /1.0/events?type=operation,lifecycle&all-projects=true (OB05, AU04).
 func (c *HTTPConnector) SubscribeEvents(ctx context.Context) (*websocket.Conn, error) {
-	wsBase := strings.Replace(c.baseURL, "https://", "wss://", 1)
-	wsBase = strings.Replace(wsBase, "http://", "ws://", 1)
 	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
 	if tr, ok := c.client.Transport.(*http.Transport); ok {
 		dialer.NetDialContext = tr.DialContext
 		dialer.TLSClientConfig = tr.TLSClientConfig
 	}
-	conn, _, err := dialer.DialContext(ctx, wsBase+"/1.0/events?type=operation,lifecycle", nil)
-	if err != nil {
-		return nil, fmt.Errorf("subscribe events: %w", err)
+	candidates := c.candidateBaseURLs()
+	var lastErr error
+	for idx, base := range candidates {
+		wsBase := strings.Replace(base, "https://", "wss://", 1)
+		wsBase = strings.Replace(wsBase, "http://", "ws://", 1)
+		conn, _, err := dialer.DialContext(ctx, wsBase+"/1.0/events?type=operation,lifecycle&all-projects=true", nil)
+		if err == nil {
+			if idx > 0 {
+				c.setActiveBaseURL(base)
+			}
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
 	}
-	return conn, nil
+	return nil, fmt.Errorf("subscribe events: %w", lastErr)
 }
 
 // GetConsoleLog retrieves the instance console ring-buffer / boot log (GS02).
@@ -1392,7 +1623,7 @@ func (c *HTTPConnector) GetConsoleLog(ctx context.Context, project, name string)
 	if project != "" {
 		p += "?project=" + url.QueryEscape(project)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+p, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.currentBaseURL()+p, nil)
 	if err != nil {
 		return "", err
 	}
@@ -1455,9 +1686,12 @@ func (c *HTTPConnector) OpenConsoleWebSockets(ctx context.Context, project, name
 	}
 	var ctrlConn *websocket.Conn
 	if secretCtrl != "" {
-		if cc, err := c.DialOperationWebSocket(ctx, op.ID, secretCtrl); err == nil {
-			ctrlConn = cc
+		cc, cErr := c.DialOperationWebSocket(ctx, op.ID, secretCtrl)
+		if cErr != nil {
+			_ = ioConn.Close()
+			return nil, nil, op.ID, fmt.Errorf("dial console control websocket: %w", cErr)
 		}
+		ctrlConn = cc
 	}
 	return ioConn, ctrlConn, op.ID, nil
 }
@@ -1483,8 +1717,8 @@ func (c *HTTPConnector) DownloadInstanceBackup(ctx context.Context, project, nam
 		p += "?project=" + url.QueryEscape(project)
 	}
 	// Use a dedicated client without the 30s timeout for streaming large backup tarballs.
-	streamClient := &http.Client{Transport: c.client.Transport}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+p, nil)
+	streamClient := c.streamClient()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.currentBaseURL()+p, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1666,7 +1900,54 @@ func (c *HTTPConnector) ListClusterMembers(ctx context.Context) ([]ClusterMember
 	if _, _, err := c.doJSON(ctx, http.MethodGet, "/1.0/cluster/members?recursion=1", nil, "", &members); err != nil {
 		return nil, err
 	}
+	var urls []string
+	for _, m := range members {
+		if strings.TrimSpace(m.URL) != "" {
+			urls = append(urls, m.URL)
+		}
+	}
+	if len(urls) > 0 {
+		c.UpdateClusterEndpoints(urls)
+	}
 	return members, nil
+}
+
+// CopyInstanceIntraCluster copies an instance to another member of the same native Incus cluster
+// without deleting the source instance (used when DeleteSource=false).
+func (c *HTTPConnector) CopyInstanceIntraCluster(ctx context.Context, project, name, targetMember, targetName, targetPool string, instanceOnly bool) (*Operation, error) {
+	q := url.Values{}
+	if project != "" {
+		q.Set("project", project)
+	}
+	if targetMember != "" {
+		q.Set("target", targetMember)
+	}
+	p := "/1.0/instances"
+	if encoded := q.Encode(); encoded != "" {
+		p += "?" + encoded
+	}
+	if targetName == "" {
+		targetName = name + "-copy"
+	}
+	source := map[string]any{
+		"type":          "copy",
+		"source":        name,
+		"instance_only": instanceOnly,
+	}
+	if project != "" {
+		source["project"] = project
+	}
+	body := map[string]any{
+		"name":   targetName,
+		"source": source,
+	}
+	if targetPool != "" {
+		body["devices"] = map[string]map[string]string{
+			"root": {"type": "disk", "path": "/", "pool": targetPool},
+		}
+	}
+	_, op, err := c.doJSON(ctx, http.MethodPost, p, body, "", nil)
+	return op, err
 }
 
 // MigrateInstanceIntraCluster moves an instance between members of the same native Incus cluster.
@@ -1772,11 +2053,8 @@ func (c *HTTPConnector) StartMigrationTarget(ctx context.Context, project string
 }
 
 // DialOperationWebSocket opens a WebSocket stream to /1.0/operations/{opID}/websocket?secret=...
-// over the exact same SSH Unix-socket or mTLS transport used by this connector.
+// over the exact same SSH Unix-socket or mTLS transport used by this connector, with automatic failover.
 func (c *HTTPConnector) DialOperationWebSocket(ctx context.Context, opID, secret string) (*websocket.Conn, error) {
-	wsBase := strings.Replace(c.baseURL, "https://", "wss://", 1)
-	wsBase = strings.Replace(wsBase, "http://", "ws://", 1)
-
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
 		ReadBufferSize:   65536,
@@ -1787,24 +2065,62 @@ func (c *HTTPConnector) DialOperationWebSocket(ctx context.Context, opID, secret
 		dialer.TLSClientConfig = tr.TLSClientConfig
 	}
 
-	wsURL := fmt.Sprintf("%s/1.0/operations/%s/websocket?secret=%s", wsBase, url.PathEscape(opID), url.QueryEscape(secret))
-	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("dial operation websocket %s: %w", opID, err)
+	candidates := c.candidateBaseURLs()
+	var lastErr error
+	for idx, base := range candidates {
+		wsBase := strings.Replace(base, "https://", "wss://", 1)
+		wsBase = strings.Replace(wsBase, "http://", "ws://", 1)
+		wsURL := fmt.Sprintf("%s/1.0/operations/%s/websocket?secret=%s", wsBase, url.PathEscape(opID), url.QueryEscape(secret))
+		conn, _, err := dialer.DialContext(ctx, wsURL, nil)
+		if err == nil {
+			if idx > 0 {
+				c.setActiveBaseURL(base)
+			}
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
 	}
-	return conn, nil
+	return nil, fmt.Errorf("dial operation websocket %s: %w", opID, lastErr)
 }
 
-// WaitOperation polls GetOperation until the async operation finishes (or ctx is cancelled).
-// Polling avoids HTTP client timeout limits on multi-minute storage migrations.
+// WaitOperation blocks on Incus's native /1.0/operations/{id}/wait?timeout=20 endpoint
+// (falling back to GetOperation polling if /wait is unsupported by a mock/legacy peer).
 func (c *HTTPConnector) WaitOperation(ctx context.Context, id string) (*Operation, error) {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
+	waitPath := fmt.Sprintf("/1.0/operations/%s/wait?timeout=20", url.PathEscape(id))
+	useNativeWait := true
 	for {
-		op, err := c.GetOperation(ctx, id)
-		if err != nil {
-			// If Incus already pruned a finished operation, return nil error only if not cancelled.
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var op Operation
+		var err error
+		callStart := time.Now()
+		if useNativeWait {
+			_, _, err = c.doJSON(ctx, http.MethodGet, waitPath, nil, "", &op)
+			if err != nil {
+				msg := err.Error()
+				if strings.Contains(msg, "HTTP 404") || strings.Contains(msg, "HTTP 405") || strings.Contains(msg, "not found") {
+					useNativeWait = false
+				} else {
+					return nil, err
+				}
+			} else if op.StatusCode == 0 && op.Status == "" {
+				// Peer returned an empty sync envelope rather than an Incus operation payload;
+				// fall back to GetOperation polling.
+				useNativeWait = false
+			}
+		}
+		if !useNativeWait {
+			fetched, gErr := c.GetOperation(ctx, id)
+			if gErr != nil {
+				return nil, gErr
+			}
+			if fetched != nil {
+				op = *fetched
+			}
 		}
 		// Incus operation status codes: 100=Created, 103=Running, 104=Cancelling, 200=Success, 400=Failure, 401=Cancelled.
 		if op.StatusCode >= 200 {
@@ -1813,14 +2129,16 @@ func (c *HTTPConnector) WaitOperation(ctx context.Context, id string) (*Operatio
 				if msg == "" {
 					msg = op.Status
 				}
-				return op, fmt.Errorf("incus operation %s failed (%d): %s", id, op.StatusCode, msg)
+				return &op, fmt.Errorf("incus operation %s failed (%d): %s", id, op.StatusCode, msg)
 			}
-			return op, nil
+			return &op, nil
 		}
-		select {
-		case <-ctx.Done():
-			return op, ctx.Err()
-		case <-ticker.C:
+		if !useNativeWait || time.Since(callStart) < 250*time.Millisecond {
+			select {
+			case <-ctx.Done():
+				return &op, ctx.Err()
+			case <-time.After(1 * time.Second):
+			}
 		}
 	}
 }

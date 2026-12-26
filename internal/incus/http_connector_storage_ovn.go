@@ -71,8 +71,8 @@ type NetworkLoadBalancer struct {
 // UploadISOVolume streams an ISO file directly into an Incus storage pool as a custom ISO volume (VM02).
 func (c *HTTPConnector) UploadISOVolume(ctx context.Context, pool, name string, r io.Reader, size int64) (*Operation, error) {
 	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom", url.PathEscape(pool))
-	streamClient := &http.Client{Transport: c.client.Transport}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+p, r)
+	streamClient := c.streamClient()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.currentBaseURL()+p, r)
 	if err != nil {
 		return nil, err
 	}
@@ -115,8 +115,8 @@ func (c *HTTPConnector) ImportVolumeBackupInProject(ctx context.Context, project
 		project = "default"
 	}
 	p := fmt.Sprintf("/1.0/storage-pools/%s/volumes/custom?project=%s", url.PathEscape(pool), url.QueryEscape(project))
-	streamClient := &http.Client{Transport: c.client.Transport}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+p, r)
+	streamClient := c.streamClient()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.currentBaseURL()+p, r)
 	if err != nil {
 		return nil, err
 	}
@@ -341,14 +341,14 @@ func (c *HTTPConnector) ImportVMImage(ctx context.Context, project string, metaR
 	if project != "" {
 		p += "?project=" + url.QueryEscape(project)
 	}
-	streamClient := &http.Client{Transport: c.client.Transport}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+p, pr)
+	streamClient := c.streamClient()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.currentBaseURL()+p, pr)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
 	if alias != "" {
-		req.Header.Set("X-Incus-alias", alias)
+		req.Header.Set("X-Incus-aliases", alias)
 	}
 	resp, err := streamClient.Do(req)
 	if err != nil {

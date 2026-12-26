@@ -77,6 +77,12 @@ func ParsePrometheusMetrics(raw string) map[string]*InstanceCounterSnapshot {
 
 		switch metricName {
 		case "incus_cpu_seconds_total":
+			// KVM VMs emit per-mode CPU counters including mode="idle" and mode="iowait".
+			// Skip idle/iowait so idle multi-vCPU VMs don't report 100% * vCPUs usage.
+			mode := strings.ToLower(strings.TrimSpace(labels["mode"]))
+			if mode == "idle" || mode == "iowait" {
+				continue
+			}
 			addFloat(&snap.CPUSecondsTotal, value)
 		case "incus_memory_MemTotal_bytes":
 			v := int64(value)

@@ -317,6 +317,7 @@ type StoragePool struct {
 type StorageVolume struct {
 	Pool        string            `json:"pool"`
 	Project     string            `json:"project,omitempty"`
+	Location    string            `json:"location,omitempty"`
 	Name        string            `json:"name"`
 	Type        string            `json:"type"`         // "custom", "container", "virtual-machine", "image"
 	ContentType string            `json:"content_type"` // "filesystem" or "block"

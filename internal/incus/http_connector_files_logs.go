@@ -185,7 +185,7 @@ func (c *HTTPConnector) ImportInstanceBackupStreamWithOptions(ctx context.Contex
 	if asCopy && !isLXD {
 		req.Header.Set("X-Incus-copy", "true")
 	}
-	longClient := &http.Client{Transport: c.client.Transport, Timeout: 0}
+	longClient := c.streamClient()
 	resp, err := longClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -521,7 +521,7 @@ func (c *HTTPConnector) UploadImageWithAliases(ctx context.Context, project stri
 			req.Header.Set("X-Incus-aliases", encoded)
 		}
 	}
-	longClient := &http.Client{Transport: c.client.Transport, Timeout: 0}
+	longClient := c.streamClient()
 	resp, err := longClient.Do(req)
 	if err != nil {
 		return nil, err

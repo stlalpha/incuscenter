@@ -159,8 +159,8 @@ func (c *HTTPConnector) ExportImageStream(ctx context.Context, project, fingerpr
 	if project != "" {
 		p += "?project=" + url.QueryEscape(project)
 	}
-	streamClient := &http.Client{Transport: c.client.Transport}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+p, nil)
+	streamClient := c.streamClient()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.currentBaseURL()+p, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -181,8 +181,8 @@ func (c *HTTPConnector) ImportImageStream(ctx context.Context, project, contentT
 	if project != "" {
 		p += "?project=" + url.QueryEscape(project)
 	}
-	streamClient := &http.Client{Transport: c.client.Transport}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+p, r)
+	streamClient := c.streamClient()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.currentBaseURL()+p, r)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +191,7 @@ func (c *HTTPConnector) ImportImageStream(ctx context.Context, project, contentT
 	}
 	req.Header.Set("Content-Type", contentType)
 	if alias != "" {
-		req.Header.Set("X-Incus-alias", alias)
+		req.Header.Set("X-Incus-aliases", alias)
 	}
 	resp, err := streamClient.Do(req)
 	if err != nil {
