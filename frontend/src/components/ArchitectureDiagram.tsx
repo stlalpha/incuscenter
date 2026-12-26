@@ -26,6 +26,7 @@ import { api, formatBytes } from '../api';
 import type { HostSnapshot, Instance, LatestInstanceMetric, Role } from '../types';
 import {
   InfraGraphCanvas,
+  type BoundaryMode,
   type DiagramFabric,
   type DiagramGroup,
   type DiagramMember,
@@ -39,7 +40,6 @@ interface ArchitectureDiagramProps {
   onOpenInstance: (hostId: string, inst: Instance, tab?: 'summary' | 'console') => void;
 }
 
-type GroupByMode = 'stack' | 'member' | 'network';
 type StatusFilter = 'all' | 'running' | 'stopped';
 type ViewMode = 'diagram' | 'cards';
 
@@ -55,6 +55,7 @@ interface NicAttachment {
   fabricId: string;
   fabricLabel: string;
   vlan?: string;
+  ipv4?: string;
 }
 
 interface WorkloadNode {
@@ -62,10 +63,9 @@ interface WorkloadNode {
   inst: Instance;
   member: string;
   project: string;
-  stackId: string;
-  stackName: string;
-  stackDesc: string;
-  stackAccent: string;
+  profiles: string[];
+  primaryProfile: string;
+  primaryFabricId: string;
   isRunning: boolean;
   primaryIP: string;
   allIPs: string[];
@@ -99,10 +99,12 @@ interface MemberSummary {
   workloads: WorkloadNode[];
 }
 
-interface StackGroup {
+interface LogicalBoundaryGroup {
   id: string;
+  entityId: string;
   title: string;
   subtitle: string;
+  kindBadge?: string;
   accent: string;
   workloads: WorkloadNode[];
   fabrics: string[];
@@ -110,6 +112,27 @@ interface StackGroup {
   totalRam: number;
   totalCpu: number;
   runningCount: number;
+  memberMeta?: MemberSummary;
+}
+
+const PROFILE_PALETTE = [
+  '#FF7A1A',
+  '#22D3EE',
+  '#F59E0B',
+  '#A78BFA',
+  '#34D399',
+  '#38BDF8',
+  '#FB7185',
+  '#FBBF24',
+];
+
+function deterministicAccent(key: string): string {
+  if (key === 'default') return '#64748B';
+  let h = 0;
+  for (let i = 0; i < key.length; i++) {
+    h = (h * 31 + key.charCodeAt(i)) >>> 0;
+  }
+  return PROFILE_PALETTE[h % PROFILE_PALETTE.length];
 }
 
 function extractIPs(inst: Instance): string[] {
@@ -127,6 +150,15 @@ function extractIPs(inst: Instance): string[] {
   return out;
 }
 
+function extractIfaceIPv4(inst: Instance, iface: string): string | undefined {
+  const info = inst.state?.network?.[iface];
+  if (!info) return undefined;
+  for (const a of info.addresses || []) {
+    if (a.family === 'inet' && a.scope === 'global') return a.address;
+  }
+  return undefined;
+}
+
 function extractNics(inst: Instance): NicAttachment[] {
   const devs = inst.expanded_devices || inst.devices || {};
   const out: NicAttachment[] = [];
@@ -136,10 +168,21 @@ function extractNics(inst: Instance): NicAttachment[] {
     const vlan = dev.vlan || '';
     const fabricId = vlan ? `${parent}/vlan${vlan}` : parent;
     const fabricLabel = vlan ? `${parent} · VLAN ${vlan}` : parent;
-    out.push({ iface, fabricId, fabricLabel, vlan: vlan || undefined });
+    out.push({
+      iface,
+      fabricId,
+      fabricLabel,
+      vlan: vlan || undefined,
+      ipv4: extractIfaceIPv4(inst, iface),
+    });
   }
   if (out.length === 0) {
-    out.push({ iface: 'eth0', fabricId: 'incusbr0', fabricLabel: 'incusbr0' });
+    out.push({
+      iface: 'eth0',
+      fabricId: 'incusbr0',
+      fabricLabel: 'incusbr0',
+      ipv4: extractIfaceIPv4(inst, 'eth0'),
+    });
   }
   return out;
 }
@@ -159,154 +202,69 @@ function extractProxies(inst: Instance): ProxyEndpoint[] {
   return out;
 }
 
-interface StackMeta {
-  id: string;
-  name: string;
-  desc: string;
-  accent: string;
-}
-
-const STACK_DEFS: Record<string, StackMeta> = {
-  phoenix: {
-    id: 'phoenix',
-    name: 'Project Phoenix',
-    desc: 'Core DNS, Observability, CA, Wazuh SIEM, Sentinel, Access & DMZ',
-    accent: '#FF7A1A',
-  },
-  'ovn-edge': {
-    id: 'ovn-edge',
-    name: 'OVN Edge & Git Platform',
-    desc: 'HA OVN reverse proxies & Forgejo Git service on lab-ovn',
-    accent: '#22D3EE',
-  },
-  horizon: {
-    id: 'horizon',
-    name: 'Horizon AS/400 & SNA Fabric',
-    desc: 'Emulated CISC/RISC AS/400 & System/38 nodes on horizon-lan0',
-    accent: '#F59E0B',
-  },
-  'as400-sna': {
-    id: 'as400-sna',
-    name: 'AS/400 Workloads & SNA Routing',
-    desc: 'TN5250 systems, ws-lan0 / wrksol-iso0 bridges & SNA hubs',
-    accent: '#FB923C',
-  },
-  mainframe: {
-    id: 'mainframe',
-    name: 'IBM Midrange & Mainframe',
-    desc: 'Standalone TN5250/TN3270 systems (TK4 MVS, S/38, RISC, V5R4)',
-    accent: '#A78BFA',
-  },
-  control: {
-    id: 'control',
-    name: 'Control Plane & Bridges',
-    desc: 'IncusCenter, LXConsole, Paradev & Mecha bridges, utility host',
-    accent: '#38BDF8',
-  },
-  backups: {
-    id: 'backups',
-    name: 'Backup Infrastructure (PBS)',
-    desc: 'Proxmox Backup Server fleet across cluster nodes',
-    accent: '#34D399',
-  },
-  workstation: {
-    id: 'workstation',
-    name: 'Workstation, AI & Media',
-    desc: 'KVM Desktop VM, Plex Media Server, AI/compute workers',
-    accent: '#60A5FA',
-  },
-};
-
-function classifyWorkload(inst: Instance, nics: NicAttachment[], proxies: ProxyEndpoint[]): StackMeta {
-  // 1. Honor explicit non-default Incus project or custom user.stack / user.project metadata first
-  const cfg = inst.expanded_config || inst.config || {};
-  const explicitStack = (cfg['user.stack'] || cfg['user.project'] || '').trim();
-  if (explicitStack) {
-    return {
-      id: `custom:${explicitStack.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-      name: explicitStack,
-      desc: 'Tagged via user.stack / user.project config',
-      accent: '#22D3EE',
-    };
-  }
-  if (inst.project && inst.project !== 'default') {
-    return {
-      id: `proj:${inst.project}`,
-      name: `Project: ${inst.project}`,
-      desc: 'Incus project namespace',
-      accent: '#22D3EE',
-    };
-  }
-
-  const name = inst.name.toLowerCase();
-  const fabricIds = nics.map((n) => n.fabricId.toLowerCase());
-  const hasTN5250 = proxies.some((p) => p.name.toLowerCase().includes('tn5250'));
-  const hasTN3270 = proxies.some((p) => p.name.toLowerCase().includes('tn3270'));
-
-  if (name.includes('-mcfarm-') || fabricIds.some((f) => f.includes('vlan20') || f.includes('vlan30'))) {
-    return STACK_DEFS.phoenix;
-  }
-  if (fabricIds.includes('lab-ovn') || name.startsWith('proxy-') || name === 'forgejo') {
-    return STACK_DEFS['ovn-edge'];
-  }
-  if (name.startsWith('horizon-') || fabricIds.includes('horizon-lan0')) {
-    return STACK_DEFS.horizon;
-  }
-  if (name.startsWith('pbs-')) {
-    return STACK_DEFS.backups;
-  }
-  if (
-    name === 'incus-center' ||
-    name === 'lxconsole' ||
-    name.endsWith('-bridge') ||
-    name === 'util'
-  ) {
-    return STACK_DEFS.control;
-  }
-  if (
-    name.startsWith('ws-') ||
-    name.startsWith('snusnu-') ||
-    name.startsWith('wrksol-') ||
-    name.startsWith('bigboi') ||
-    name.startsWith('cloneboi') ||
-    name.startsWith('cloned-') ||
-    name === 'smallie-biggs' ||
-    name === 'tootius' ||
-    name === 'test-build' ||
-    fabricIds.includes('ws-lan0') ||
-    fabricIds.includes('wrksol-iso0')
-  ) {
-    return STACK_DEFS['as400-sna'];
-  }
-  if (name === 'tk4' || name === 's38' || name === 'risc150' || name === 'v5r4' || hasTN3270 || hasTN5250) {
-    return STACK_DEFS.mainframe;
-  }
-  if (inst.workload_kind === 'vm' || name === 'plex' || name.includes('deepseek') || name === 'slic-rick') {
-    return STACK_DEFS.workstation;
-  }
-  return {
-    id: 'general',
-    name: 'General Workloads',
-    desc: 'Other deployed containers & VMs',
-    accent: '#94A3B8',
-  };
-}
-
 function fabricKindAndAccent(fabricId: string, managedType?: string): { kind: FabricSummary['kind']; accent: string } {
   const f = fabricId.toLowerCase();
   if (f.includes('ovn') || managedType === 'ovn') return { kind: 'ovn', accent: '#22D3EE' };
-  if (f.includes('vlan20')) return { kind: 'vlan', accent: '#FF7A1A' };
-  if (f.includes('vlan30')) return { kind: 'vlan', accent: '#FBBF24' };
-  if (f.includes('vlan')) return { kind: 'vlan', accent: '#FB923C' };
-  if (f.includes('enp') || f.includes('eno') || managedType === 'physical') return { kind: 'physical', accent: '#34D399' };
-  return { kind: 'bridge', accent: '#38BDF8' };
+  if (f.includes('/vlan')) {
+    const vlanNum = Number(f.split('/vlan')[1] || 0);
+    return { kind: 'vlan', accent: vlanNum % 20 === 0 ? '#FF7A1A' : '#FBBF24' };
+  }
+  if (f.startsWith('enp') || f.startsWith('eno') || f.startsWith('ens') || f.startsWith('eth') || managedType === 'physical') {
+    return { kind: 'physical', accent: '#34D399' };
+  }
+  if (f === 'incusbr0') return { kind: 'bridge', accent: '#38BDF8' };
+  return { kind: 'bridge', accent: deterministicAccent(fabricId) };
 }
 
-function memberShortLabel(name: string): string {
-  if (name === 'inkydinkydoo') return 'inky1';
-  if (name === 'inkdinkytoo') return 'inky2';
-  if (name === 'inkydinkythree') return 'inky3';
-  return name.length > 10 ? name.slice(0, 10) : name;
+/**
+ * Pick an instance's primary L2/L3 network isolation boundary when it has multiple NICs:
+ * OVN overlay > VLAN segment > dedicated managed bridge > physical NIC > default bridge (incusbr0).
+ * Secondary NICs remain attached and render as real cross-domain bridge wires!
+ */
+function pickPrimaryFabricId(nics: NicAttachment[], netTypes: Map<string, string>): string {
+  const rank = (nic: NicAttachment): number => {
+    const base = nic.fabricId.split('/')[0];
+    const kind = fabricKindAndAccent(nic.fabricId, netTypes.get(base)).kind;
+    if (kind === 'ovn') return 0;
+    if (kind === 'vlan') return 1;
+    if (kind === 'bridge' && nic.fabricId !== 'incusbr0') return 2;
+    if (kind === 'physical') return 3;
+    return 4;
+  };
+  const sorted = [...nics].sort((a, b) => rank(a) - rank(b) || a.iface.localeCompare(b.iface));
+  return sorted[0]?.fabricId || 'incusbr0';
+}
+
+/**
+ * Dynamically infer a `/24` subnet string from live IPv4 addresses observed on a given fabric
+ * when Incus has no managed `ipv4.address` config (e.g., unmanaged VLAN trunks or macvlan NICs).
+ */
+function inferSubnetFromWorkloads(fabricId: string, workloads: WorkloadNode[]): string {
+  const counts = new Map<string, number>();
+  for (const w of workloads) {
+    for (const nic of w.nics) {
+      if (nic.fabricId !== fabricId || !nic.ipv4) continue;
+      const parts = nic.ipv4.split('.');
+      if (parts.length === 4) {
+        const prefix = `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+        counts.set(prefix, (counts.get(prefix) || 0) + 1);
+      }
+    }
+  }
+  let best = '';
+  let bestCnt = 0;
+  for (const [prefix, cnt] of counts.entries()) {
+    if (cnt > bestCnt) {
+      best = prefix;
+      bestCnt = cnt;
+    }
+  }
+  return best;
+}
+
+function compactHostLabel(name: string): string {
+  if (name.length <= 14) return name;
+  return `${name.slice(0, 12)}…`;
 }
 
 function sanitizeMermaidId(raw: string): string {
@@ -314,24 +272,28 @@ function sanitizeMermaidId(raw: string): string {
 }
 
 function buildMermaidExport(
+  boundaryMode: BoundaryMode,
   fabrics: FabricSummary[],
-  groups: StackGroup[],
+  groups: LogicalBoundaryGroup[],
   members: MemberSummary[],
   hostName: string
 ): string {
   const lines: string[] = [
-    `%% Infrastructure Architecture Diagram — ${hostName}`,
-    `%% Generated live by MCBROS iCenter`,
+    `%% Infrastructure Architecture Diagram — ${hostName} (Boundaries: ${boundaryMode})`,
+    `%% Generated live from Incus logical constructs by MCBROS iCenter`,
     'flowchart TB',
     '',
-    '  subgraph FABRICS["Network & Ingress Fabrics"]',
   ];
-  for (const f of fabrics) {
-    const id = sanitizeMermaidId(`fab_${f.id}`);
-    const cidr = f.cidr ? ` (${f.cidr})` : '';
-    lines.push(`    ${id}["${f.label}${cidr} — ${f.workloads.length} attached"]`);
+
+  if (boundaryMode !== 'network') {
+    lines.push('  subgraph FABRICS["Network Fabrics & VLANs"]');
+    for (const f of fabrics) {
+      const id = sanitizeMermaidId(`fab_${f.id}`);
+      const cidr = f.cidr ? ` (${f.cidr})` : '';
+      lines.push(`    ${id}["${f.label}${cidr} — ${f.workloads.length} ports"]`);
+    }
+    lines.push('  end', '');
   }
-  lines.push('  end', '');
 
   for (const g of groups) {
     const sgId = sanitizeMermaidId(`grp_${g.id}`);
@@ -341,32 +303,56 @@ function buildMermaidExport(
       const kind = w.inst.workload_kind === 'vm' ? 'VM' : 'LXC';
       const ip = w.primaryIP ? ` · ${w.primaryIP}` : '';
       const st = w.isRunning ? '●' : '○';
-      lines.push(`    ${wid}["${st} ${w.inst.name} (${kind}${ip}) [${memberShortLabel(w.member)}]"]`);
+      lines.push(`    ${wid}["${st} ${w.inst.name} (${kind}${ip}) [${compactHostLabel(w.member)}]"]`);
     }
     lines.push('  end', '');
   }
 
-  lines.push('  subgraph NODES["Physical Cluster Members"]');
-  for (const m of members) {
-    const mid = sanitizeMermaidId(`node_${m.name}`);
-    const role = m.isLeader ? ' ★ LEADER' : '';
-    const memStr = m.memTotal > 0 ? ` · ${Math.round(m.memTotal / 1073741824)} GiB` : '';
-    lines.push(`    ${mid}["${m.name}${role} (${m.cpuTotal}c${memStr})"]`);
+  if (boundaryMode !== 'member') {
+    lines.push('  subgraph NODES["Physical Cluster Members"]');
+    for (const m of members) {
+      const mid = sanitizeMermaidId(`node_${m.name}`);
+      const role = m.isLeader ? ' ★ LEADER' : '';
+      const memStr = m.memTotal > 0 ? ` · ${Math.round(m.memTotal / 1073741824)} GiB` : '';
+      lines.push(`    ${mid}["${m.name}${role} (${m.cpuTotal}c${memStr})"]`);
+    }
+    lines.push('  end', '');
   }
-  lines.push('  end', '');
 
-  // Connect fabrics -> groups and groups -> physical nodes (high-level clean edges)
   for (const g of groups) {
     const sgId = sanitizeMermaidId(`grp_${g.id}`);
-    for (const fid of g.fabrics) {
-      lines.push(`  ${sanitizeMermaidId(`fab_${fid}`)} --> ${sgId}`);
+    if (boundaryMode !== 'network') {
+      for (const fid of g.fabrics) {
+        lines.push(`  ${sanitizeMermaidId(`fab_${fid}`)} --> ${sgId}`);
+      }
     }
-    for (const mname of g.members) {
-      lines.push(`  ${sgId} --> ${sanitizeMermaidId(`node_${mname}`)}`);
+    if (boundaryMode !== 'member') {
+      for (const mname of g.members) {
+        lines.push(`  ${sgId} --> ${sanitizeMermaidId(`node_${mname}`)}`);
+      }
     }
   }
   return lines.join('\n');
 }
+
+const BOUNDARY_META: Record<BoundaryMode, { label: string; desc: string }> = {
+  network: {
+    label: 'Network / VLANs',
+    desc: 'Boundaries = actual L2/L3 network domains, VLANs, OVN overlays & bridges (dashed green wires = multi-homed dual-NIC bridges)',
+  },
+  profile: {
+    label: 'Incus Profiles',
+    desc: 'Boundaries = actual highest-precedence Incus profile applied to each instance (real config/device policy groups)',
+  },
+  member: {
+    label: 'Physical Hosts',
+    desc: 'Boundaries = actual physical cluster members / ZFS failure domains connected by the Dqlite 7.8 Raft quorum bus',
+  },
+  project: {
+    label: 'Incus Projects',
+    desc: 'Boundaries = actual Incus multi-tenant project namespaces',
+  },
+};
 
 export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
   snapshots,
@@ -377,15 +363,15 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
 }) => {
   const [selectedHostId, setSelectedHostId] = useState<string>(initialHostId || snapshots[0]?.host.id || '');
   const [viewMode, setViewMode] = useState<ViewMode>('diagram');
-  const [groupBy, setGroupBy] = useState<GroupByMode>('stack');
+  const [boundaryMode, setBoundaryMode] = useState<BoundaryMode>('network');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [latestMetrics, setLatestMetrics] = useState<Record<string, LatestInstanceMetric>>({});
 
-  // Interactive cross-tier focus filter (click a fabric, stack, or physical node to trace exact dependencies)
+  // Interactive cross-tier focus filter (Cards view)
   const [focusFabric, setFocusFabric] = useState<string | null>(null);
   const [focusMember, setFocusMember] = useState<string | null>(null);
-  const [focusStack, setFocusStack] = useState<string | null>(null);
+  const [focusBoundary, setFocusBoundary] = useState<string | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [copiedMermaid, setCopiedMermaid] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
@@ -421,16 +407,23 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
         workloadMap: wMap,
         fabrics: [] as FabricSummary[],
         members: [] as MemberSummary[],
-        groups: [] as StackGroup[],
+        groups: [] as LogicalBoundaryGroup[],
       };
     }
 
     const netMetaByName = new Map(
       (snapshot.networks || []).map((n) => [
         n.name,
-        { type: n.type, cidr: n.config?.['ipv4.address'] && n.config['ipv4.address'] !== 'none' ? n.config['ipv4.address'] : '' },
+        {
+          type: n.type,
+          description: n.description || '',
+          cidr: n.config?.['ipv4.address'] && n.config['ipv4.address'] !== 'none' ? n.config['ipv4.address'] : '',
+        },
       ])
     );
+    const netTypeByName = new Map((snapshot.networks || []).map((n) => [n.name, n.type]));
+    const profileDescByName = new Map((snapshot.profiles || []).map((p) => [p.name, p.description || '']));
+    const projectDescByName = new Map((snapshot.projects || []).map((p) => [p.name, p.description || '']));
 
     const q = searchTerm.trim().toLowerCase();
     const list: WorkloadNode[] = [];
@@ -442,18 +435,20 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
       const nics = extractNics(inst);
       const proxies = extractProxies(inst);
       const ips = extractIPs(inst);
-      const stack = classifyWorkload(inst, nics, proxies);
       const member = inst.location || snapshot.server_info?.environment?.server_name || snapshot.host.name;
+      const profiles = inst.profiles && inst.profiles.length > 0 ? inst.profiles : ['default'];
+      // In Incus, profiles are applied in order — the last profile in the stack has highest precedence
+      const primaryProfile = profiles[profiles.length - 1] || 'default';
+      const primaryFabricId = pickPrimaryFabricId(nics, netTypeByName);
 
       const node: WorkloadNode = {
         key,
         inst,
         member,
         project: inst.project || 'default',
-        stackId: stack.id,
-        stackName: stack.name,
-        stackDesc: stack.desc,
-        stackAccent: stack.accent,
+        profiles,
+        primaryProfile,
+        primaryFabricId,
         isRunning,
         primaryIP: ips[0] || '',
         allIPs: ips,
@@ -469,7 +464,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
       if (statusFilter === 'running' && !isRunning) continue;
       if (statusFilter === 'stopped' && isRunning) continue;
       if (q) {
-        const hay = `${inst.name} ${member} ${stack.name} ${ips.join(' ')} ${nics
+        const hay = `${inst.name} ${member} ${inst.project} ${profiles.join(' ')} ${ips.join(' ')} ${nics
           .map((n) => n.fabricLabel)
           .join(' ')} ${proxies.map((p) => p.shortLabel).join(' ')}`.toLowerCase();
         if (!hay.includes(q)) continue;
@@ -477,7 +472,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
       list.push(node);
     }
 
-    // Build Fabrics (Tier 1)
+    // Build Real Network Fabrics from actual NIC attachments + Incus network metadata
     const fabMap = new Map<string, FabricSummary>();
     for (const w of list) {
       for (const nic of w.nics) {
@@ -485,10 +480,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
           const baseName = nic.fabricId.split('/')[0];
           const netMeta = netMetaByName.get(baseName);
           const { kind, accent } = fabricKindAndAccent(nic.fabricId, netMeta?.type);
-          let cidr = netMeta?.cidr || '';
-          if (nic.fabricId === 'br0/vlan20') cidr = '10.3.20.0/24';
-          else if (nic.fabricId === 'br0/vlan30') cidr = '10.3.30.0/24';
-          else if (baseName === 'enp1s0f0' || baseName === 'eno1') cidr = 'LAN 192.168.6.0/24';
+          const cidr = netMeta?.cidr || inferSubnetFromWorkloads(nic.fabricId, list);
           fabMap.set(nic.fabricId, {
             id: nic.fabricId,
             label: nic.fabricLabel,
@@ -504,9 +496,11 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
         }
       }
     }
-    const fabList = Array.from(fabMap.values()).sort((a, b) => b.workloads.length - a.workloads.length || a.label.localeCompare(b.label));
+    const fabList = Array.from(fabMap.values()).sort(
+      (a, b) => b.workloads.length - a.workloads.length || a.label.localeCompare(b.label)
+    );
 
-    // Build Physical Members (Tier 3)
+    // Build Real Physical Cluster Members
     const memInfoMap = new Map<string, { isLeader: boolean; status: string; url: string }>();
     for (const cm of snapshot.cluster_members || []) {
       memInfoMap.set(cm.server_name, {
@@ -548,15 +542,27 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
         workloads: mWorkloads,
       };
     });
+    const memByName = new Map(memList.map((m) => [m.name, m]));
 
-    // Build Tier 2 Swimlane Groups based on selected groupBy axis
-    const grpMap = new Map<string, StackGroup>();
-    const addToGroup = (id: string, title: string, subtitle: string, accent: string, w: WorkloadNode) => {
+    // Build Real Logical Boundary Groups — ZERO topical heuristics!
+    const grpMap = new Map<string, LogicalBoundaryGroup>();
+    const addToGroup = (
+      id: string,
+      entityId: string,
+      title: string,
+      subtitle: string,
+      accent: string,
+      w: WorkloadNode,
+      kindBadge?: string,
+      memberMeta?: MemberSummary
+    ) => {
       if (!grpMap.has(id)) {
         grpMap.set(id, {
           id,
+          entityId,
           title,
           subtitle,
+          kindBadge,
           accent,
           workloads: [],
           fabrics: [],
@@ -564,6 +570,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
           totalRam: 0,
           totalCpu: 0,
           runningCount: 0,
+          memberMeta,
         });
       }
       const g = grpMap.get(id)!;
@@ -580,40 +587,80 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
     };
 
     for (const w of list) {
-      if (groupBy === 'stack') {
-        addToGroup(w.stackId, w.stackName, w.stackDesc, w.stackAccent, w);
-      } else if (groupBy === 'member') {
-        const mInfo = memInfoMap.get(w.member);
+      if (boundaryMode === 'network') {
+        const fab = fabMap.get(w.primaryFabricId);
+        const baseName = w.primaryFabricId.split('/')[0];
+        const netDesc = netMetaByName.get(baseName)?.description;
+        const subtitle = fab?.cidr
+          ? `${fab.cidr}${netDesc ? ` · ${netDesc}` : ''}`
+          : netDesc || (fab?.kind === 'physical' ? 'Direct physical L2 interface' : 'Isolated L2 bridge segment');
+        addToGroup(
+          `net:${w.primaryFabricId}`,
+          w.primaryFabricId,
+          fab?.label || w.primaryFabricId,
+          subtitle,
+          fab?.accent || '#38BDF8',
+          w,
+          fab?.kind?.toUpperCase() || 'BRIDGE'
+        );
+      } else if (boundaryMode === 'profile') {
+        const pName = w.primaryProfile;
+        const pDesc = profileDescByName.get(pName);
+        addToGroup(
+          `prof:${pName}`,
+          pName,
+          pName,
+          pDesc || (pName === 'default' ? 'Base default Incus profile only' : 'Incus profile boundary'),
+          deterministicAccent(pName),
+          w,
+          'PROFILE'
+        );
+      } else if (boundaryMode === 'member') {
+        const mInfo = memByName.get(w.member);
         addToGroup(
           `member:${w.member}`,
           w.member,
-          mInfo?.isLeader ? 'Dqlite Cluster Leader' : 'Cluster Member Host',
+          w.member,
+          mInfo ? `${mInfo.url.replace(/^https?:\/\//, '')} · ${mInfo.cpuTotal} CPU threads` : 'Cluster host',
           mInfo?.isLeader ? '#FF7A1A' : '#22D3EE',
-          w
+          w,
+          mInfo?.isLeader ? '★ LEADER' : 'MEMBER',
+          mInfo
         );
       } else {
-        // By primary / non-incusbr0 network fabric
-        const primaryNic = w.nics.find((n) => n.fabricId !== 'incusbr0') || w.nics[0];
-        const fab = fabMap.get(primaryNic.fabricId);
+        const proj = w.project;
+        const pDesc = projectDescByName.get(proj);
         addToGroup(
-          `net:${primaryNic.fabricId}`,
-          primaryNic.fabricLabel,
-          fab?.cidr ? `Subnet ${fab.cidr}` : 'L2 Network Segment',
-          fab?.accent || '#38BDF8',
-          w
+          `proj:${proj}`,
+          proj,
+          `project: ${proj}`,
+          pDesc || (proj === 'default' ? 'Default Incus project namespace' : 'Incus project namespace'),
+          proj === 'default' ? '#22D3EE' : deterministicAccent(proj),
+          w,
+          'PROJECT'
         );
       }
     }
 
-    const stackOrder = ['phoenix', 'ovn-edge', 'control', 'backups', 'workstation', 'horizon', 'as400-sna', 'mainframe', 'general'];
     const grpList = Array.from(grpMap.values()).sort((a, b) => {
-      if (groupBy === 'stack') {
-        const ia = stackOrder.indexOf(a.id);
-        const ib = stackOrder.indexOf(b.id);
-        if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      if (boundaryMode === 'network') {
+        const rank = (badge?: string, title?: string) => {
+          if (badge === 'VLAN') return 0;
+          if (badge === 'OVN') return 1;
+          if (badge === 'BRIDGE' && title !== 'incusbr0') return 2;
+          if (badge === 'PHYSICAL') return 3;
+          return 4;
+        };
+        const rd = rank(a.kindBadge, a.title) - rank(b.kindBadge, b.title);
+        if (rd !== 0) return rd;
+      }
+      if (boundaryMode === 'profile') {
+        if (a.entityId === 'default' && b.entityId !== 'default') return 1;
+        if (b.entityId === 'default' && a.entityId !== 'default') return -1;
       }
       return b.runningCount - a.runningCount || a.title.localeCompare(b.title);
     });
+
     for (const g of grpList) {
       g.workloads.sort((a, b) => {
         if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
@@ -624,34 +671,33 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
     }
 
     return { workloads: list, workloadMap: wMap, fabrics: fabList, members: memList, groups: grpList };
-  }, [snapshot, latestMetrics, groupBy, statusFilter, searchTerm]);
+  }, [snapshot, latestMetrics, boundaryMode, statusFilter, searchTerm]);
 
   const selectedWorkload = selectedKey ? workloadMap.get(selectedKey) || null : null;
 
-  const hasAnyFocus = Boolean(focusFabric || focusMember || focusStack);
+  const hasAnyFocus = Boolean(focusFabric || focusMember || focusBoundary);
   const clearFocus = () => {
     setFocusFabric(null);
     setFocusMember(null);
-    setFocusStack(null);
+    setFocusBoundary(null);
   };
 
   const isWorkloadHighlighted = (w: WorkloadNode): boolean => {
     if (!hasAnyFocus) return true;
     if (focusFabric && !w.nics.some((n) => n.fabricId === focusFabric)) return false;
     if (focusMember && w.member !== focusMember) return false;
-    if (focusStack && w.stackId !== focusStack && `member:${w.member}` !== focusStack && !focusStack.startsWith('net:')) {
-      return false;
-    }
-    if (focusStack?.startsWith('net:')) {
-      const fid = focusStack.slice(4);
-      if (!w.nics.some((n) => n.fabricId === fid)) return false;
+    if (focusBoundary) {
+      if (focusBoundary.startsWith('net:') && !w.nics.some((n) => n.fabricId === focusBoundary.slice(4))) return false;
+      if (focusBoundary.startsWith('prof:') && !w.profiles.includes(focusBoundary.slice(5))) return false;
+      if (focusBoundary.startsWith('member:') && w.member !== focusBoundary.slice(7)) return false;
+      if (focusBoundary.startsWith('proj:') && w.project !== focusBoundary.slice(5)) return false;
     }
     return true;
   };
 
-  const isGroupHighlighted = (g: StackGroup): boolean => {
+  const isGroupHighlighted = (g: LogicalBoundaryGroup): boolean => {
     if (!hasAnyFocus) return true;
-    if (focusStack && g.id !== focusStack) return false;
+    if (focusBoundary && g.id !== focusBoundary) return false;
     return g.workloads.some(isWorkloadHighlighted);
   };
 
@@ -669,7 +715,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
 
   const handleCopyMermaid = async () => {
     if (!snapshot) return;
-    const mmd = buildMermaidExport(fabrics, groups, members, snapshot.host.name);
+    const mmd = buildMermaidExport(boundaryMode, fabrics, groups, members, snapshot.host.name);
     await navigator.clipboard.writeText(mmd);
     setCopiedMermaid(true);
     setTimeout(() => setCopiedMermaid(false), 2000);
@@ -677,12 +723,12 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
 
   const handleDownloadMermaid = () => {
     if (!snapshot) return;
-    const mmd = buildMermaidExport(fabrics, groups, members, snapshot.host.name);
+    const mmd = buildMermaidExport(boundaryMode, fabrics, groups, members, snapshot.host.name);
     const blob = new Blob([mmd], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${snapshot.host.name}-infrastructure-diagram.mmd`;
+    a.download = `${snapshot.host.name}-${boundaryMode}-diagram.mmd`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -718,33 +764,6 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
       accent: f.accent,
       workloadKeys: f.workloads.map((w) => w.key),
     }));
-    const dGroups: DiagramGroup[] = groups.map((g) => ({
-      id: g.id,
-      title: g.title,
-      subtitle: g.subtitle,
-      accent: g.accent,
-      fabrics: g.fabrics,
-      members: g.members,
-      runningCount: g.runningCount,
-      totalRam: g.totalRam,
-      totalCpu: g.totalCpu,
-      workloads: g.workloads.map((w) => ({
-        key: w.key,
-        name: w.inst.name,
-        kind: w.inst.workload_kind,
-        status: w.inst.status,
-        isRunning: w.isRunning,
-        member: w.member,
-        stackId: w.stackId,
-        stackName: w.stackName,
-        primaryIP: w.primaryIP,
-        allIPs: w.allIPs,
-        nics: w.nics,
-        proxies: w.proxies,
-        cpuPct: w.cpuPct,
-        memUsed: w.memUsed,
-      })),
-    }));
     const dMembers: DiagramMember[] = members.map((m) => ({
       name: m.name,
       isLeader: m.isLeader,
@@ -757,6 +776,38 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
       storageTotal: m.storageTotal,
       workloadCount: m.workloads.length,
       runningCount: m.workloads.filter((w) => w.isRunning).length,
+    }));
+    const dMemberByName = new Map(dMembers.map((m) => [m.name, m]));
+    const dGroups: DiagramGroup[] = groups.map((g) => ({
+      id: g.id,
+      entityId: g.entityId,
+      title: g.title,
+      subtitle: g.subtitle,
+      kindBadge: g.kindBadge,
+      accent: g.accent,
+      fabrics: g.fabrics,
+      members: g.members,
+      runningCount: g.runningCount,
+      totalRam: g.totalRam,
+      totalCpu: g.totalCpu,
+      memberMeta: g.memberMeta ? dMemberByName.get(g.memberMeta.name) : undefined,
+      workloads: g.workloads.map((w) => ({
+        key: w.key,
+        name: w.inst.name,
+        kind: w.inst.workload_kind,
+        status: w.inst.status,
+        isRunning: w.isRunning,
+        member: w.member,
+        project: w.project,
+        profiles: w.profiles,
+        primaryFabricId: w.primaryFabricId,
+        primaryIP: w.primaryIP,
+        allIPs: w.allIPs,
+        nics: w.nics,
+        proxies: w.proxies,
+        cpuPct: w.cpuPct,
+        memUsed: w.memUsed,
+      })),
     }));
     return { fabrics: dFabrics, groups: dGroups, members: dMembers };
   }, [fabrics, groups, members]);
@@ -774,11 +825,11 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
                 Infrastructure Architecture Diagram
               </h2>
               <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-[#1B2229] border border-slate-600/50 text-[#22D3EE]">
-                {runningTotal}/{workloads.length} UP · {groups.length} GROUPS · {members.length} NODES
+                {runningTotal}/{workloads.length} UP · {groups.length} {BOUNDARY_META[boundaryMode].label.toUpperCase()} · {members.length} NODES
               </span>
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Click any network fabric, project stack, or cluster node to trace dependencies across all 3 tiers. Click any workload to inspect or open console.
+              {BOUNDARY_META[boundaryMode].desc}
             </p>
           </div>
 
@@ -825,28 +876,23 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
               </button>
             </div>
 
-            {/* Group-By Switcher */}
+            {/* Real Logical Boundary Switcher */}
             <div className="flex items-center bg-[#13181D] border border-slate-700/70 rounded-lg p-0.5">
-              {(
-                [
-                  ['stack', 'By Project / Stack'],
-                  ['network', 'By Network / VLAN'],
-                  ['member', 'By Cluster Node'],
-                ] as Array<[GroupByMode, string]>
-              ).map(([mode, label]) => (
+              <span className="px-2 text-[10px] font-mono uppercase text-slate-500 select-none">Boundaries:</span>
+              {(['network', 'profile', 'member', 'project'] as BoundaryMode[]).map((mode) => (
                 <button
                   key={mode}
                   onClick={() => {
-                    setGroupBy(mode);
-                    setFocusStack(null);
+                    setBoundaryMode(mode);
+                    setFocusBoundary(null);
                   }}
                   className={`px-2.5 py-1 rounded text-[11px] font-medium transition cursor-pointer ${
-                    groupBy === mode
+                    boundaryMode === mode
                       ? 'bg-[#FF7A1A] text-[#0B0D10] font-semibold'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  {label}
+                  {BOUNDARY_META[mode].label}
                 </button>
               ))}
             </div>
@@ -867,7 +913,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
                 type="search"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                placeholder="Search service, IP, port..."
+                placeholder="Search service, IP, profile..."
                 className="w-40 pl-6 pr-2 py-1 rounded bg-[#13181D] border border-slate-700/70 text-slate-100 placeholder-slate-500 text-[11px]"
               />
             </div>
@@ -900,19 +946,19 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
           </div>
         </div>
 
-        {/* Active Focus Banner */}
-        {hasAnyFocus && (
+        {/* Active Focus Banner (Cards View) */}
+        {viewMode === 'cards' && hasAnyFocus && (
           <div className="mt-2.5 pt-2 border-t border-slate-700/50 flex items-center justify-between text-[11px] font-mono">
             <div className="flex items-center gap-2 text-[#22D3EE]">
               <span>TRACING DEPENDENCIES:</span>
               {focusFabric && (
                 <span className="px-2 py-0.5 rounded bg-[#22D3EE]/15 border border-[#22D3EE]/40">
-                  Fabric: {focusFabric}
+                  Network: {focusFabric}
                 </span>
               )}
-              {focusStack && (
+              {focusBoundary && (
                 <span className="px-2 py-0.5 rounded bg-[#FF7A1A]/15 border border-[#FF7A1A]/40 text-[#FFA23A]">
-                  Group: {groups.find((g) => g.id === focusStack)?.title || focusStack}
+                  Boundary: {groups.find((g) => g.id === focusBoundary)?.title || focusBoundary}
                 </span>
               )}
               {focusMember && (
@@ -933,6 +979,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
 
       {viewMode === 'diagram' ? (
         <InfraGraphCanvas
+          boundaryMode={boundaryMode}
           fabrics={diagramProps.fabrics}
           groups={diagramProps.groups}
           members={diagramProps.members}
@@ -940,278 +987,282 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
           onSelectWorkload={(k) => setSelectedKey(k)}
         />
       ) : (
-      <>
-      {/* TIER 1: NETWORK & INGRESS FABRICS */}
-      <section className="space-y-2">
-        <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em] text-slate-400">
-          <span className="px-1.5 py-0.5 rounded bg-[#1B2229] text-[#22D3EE] border border-slate-700/70">TIER 1</span>
-          <span>Network Fabrics, VLANs & Overlays</span>
-          <div className="flex-1 h-px bg-slate-800" />
-        </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
-          {fabrics.map((fab) => {
-            const active = focusFabric === fab.id;
-            const highlighted = isFabricHighlighted(fab);
-            return (
-              <button
-                key={fab.id}
-                onClick={() => setFocusFabric((prev) => (prev === fab.id ? null : fab.id))}
-                className={`text-left p-3 rounded-xl border transition cursor-pointer ${
-                  active
-                    ? 'bg-[#1B2229] border-[#22D3EE] ring-1 ring-[#22D3EE]/40'
-                    : 'bg-[#13181D] border-slate-700/60 hover:border-slate-500/70'
-                } ${highlighted ? 'opacity-100' : 'opacity-30'}`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="flex items-center gap-1.5 font-mono text-xs font-bold text-white truncate">
-                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: fab.accent }} />
-                    {fab.label}
-                  </span>
-                  <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#0B0D10] text-slate-300 border border-slate-700/60">
-                    {fab.kind}
-                  </span>
+        <>
+          {/* TIER 1: NETWORK FABRICS (omitted when boundaries already ARE Network / VLANs) */}
+          {boundaryMode !== 'network' && (
+            <>
+              <section className="space-y-2">
+                <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em] text-slate-400">
+                  <span className="px-1.5 py-0.5 rounded bg-[#1B2229] text-[#22D3EE] border border-slate-700/70">NETWORKS</span>
+                  <span>L2/L3 Fabrics, VLANs & Overlays</span>
+                  <div className="flex-1 h-px bg-slate-800" />
                 </div>
-                <div className="flex items-center justify-between mt-1.5 text-[10px] font-mono text-slate-400">
-                  <span className="truncate">{fab.cidr || 'L2 isolated'}</span>
-                  <span className="text-[#22D3EE] font-semibold shrink-0">{fab.workloads.length} attached</span>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Connector Arrow Divider */}
-      <div className="flex items-center justify-center gap-3 text-[10px] font-mono text-slate-500 select-none">
-        <div className="h-px flex-1 bg-gradient-to-r from-transparent via-slate-700/70 to-transparent" />
-        <span>▼ NIC / VLAN / PROXY ATTACHMENTS ▼</span>
-        <div className="h-px flex-1 bg-gradient-to-r from-transparent via-slate-700/70 to-transparent" />
-      </div>
-
-      {/* TIER 2: DEPLOYED PROJECTS / WORKLOAD STACKS */}
-      <section className="space-y-2">
-        <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em] text-slate-400">
-          <span className="px-1.5 py-0.5 rounded bg-[#1B2229] text-[#FF7A1A] border border-slate-700/70">TIER 2</span>
-          <span>
-            Deployed Workloads —{' '}
-            {groupBy === 'stack' ? 'By Project / Workload Stack' : groupBy === 'network' ? 'By Network Fabric' : 'By Cluster Member'}
-          </span>
-          <div className="flex-1 h-px bg-slate-800" />
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-3.5">
-          {groups.map((grp) => {
-            const grpActive = focusStack === grp.id;
-            const grpHighlighted = isGroupHighlighted(grp);
-            return (
-              <div
-                key={grp.id}
-                className={`rounded-xl bg-[#13181D] border transition overflow-hidden flex flex-col ${
-                  grpActive
-                    ? 'border-[#FF7A1A] ring-1 ring-[#FF7A1A]/40'
-                    : 'border-slate-700/60'
-                } ${grpHighlighted ? 'opacity-100' : 'opacity-30'}`}
-              >
-                {/* Stack Swimlane Header */}
-                <button
-                  onClick={() => setFocusStack((prev) => (prev === grp.id ? null : grp.id))}
-                  className="w-full text-left px-3.5 py-2.5 bg-[#0E1216] border-b border-slate-700/60 flex items-start justify-between gap-2 hover:bg-[#161D24] transition cursor-pointer"
-                  style={{ borderTop: `3px solid ${grp.accent}` }}
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-bold text-sm text-white truncate">{grp.title}</span>
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#1B2229] text-slate-200 border border-slate-700/60 shrink-0">
-                        {grp.runningCount}/{grp.workloads.length} UP
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-400 truncate mt-0.5">{grp.subtitle}</div>
-                  </div>
-                  <div className="text-right font-mono text-[10px] shrink-0">
-                    <div className="text-[#22D3EE] font-semibold">{formatBytes(grp.totalRam)}</div>
-                    <div className="text-[#FFA23A]">{grp.totalCpu.toFixed(1)}% CPU</div>
-                  </div>
-                </button>
-
-                {/* Attached Fabrics & Placement Pills */}
-                <div className="px-3.5 py-1.5 bg-[#10151B] border-b border-slate-800 flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono">
-                  <div className="flex flex-wrap items-center gap-1">
-                    {grp.fabrics.slice(0, 4).map((fid) => (
-                      <span
-                        key={fid}
-                        className="px-1.5 py-0.5 rounded bg-[#1B2229] text-slate-300 border border-slate-700/50"
-                      >
-                        {fid}
-                      </span>
-                    ))}
-                  </div>
-                  <div className="flex items-center gap-1">
-                    {grp.members.map((mn) => (
-                      <span
-                        key={mn}
-                        className="px-1.5 py-0.5 rounded bg-[#22D3EE]/10 text-[#22D3EE] border border-[#22D3EE]/30"
-                      >
-                        {memberShortLabel(mn)}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Deployed Service Rows */}
-                <div className="p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                  {grp.workloads.map((w) => {
-                    const hi = isWorkloadHighlighted(w);
-                    const isSel = selectedKey === w.key;
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5">
+                  {fabrics.map((fab) => {
+                    const active = focusFabric === fab.id;
+                    const highlighted = isFabricHighlighted(fab);
                     return (
                       <button
-                        key={w.key}
-                        onClick={() => setSelectedKey(w.key)}
-                        className={`text-left px-2.5 py-2 rounded-lg border transition cursor-pointer ${
-                          isSel
-                            ? 'bg-[#1F2934] border-[#FFC45C] ring-1 ring-[#FFC45C]/40'
-                            : 'bg-[#0E1216]/90 border-slate-800 hover:border-slate-600 hover:bg-[#182028]'
-                        } ${hi ? 'opacity-100' : 'opacity-25'}`}
+                        key={fab.id}
+                        onClick={() => setFocusFabric((prev) => (prev === fab.id ? null : fab.id))}
+                        className={`text-left p-3 rounded-xl border transition cursor-pointer ${
+                          active
+                            ? 'bg-[#1B2229] border-[#22D3EE] ring-1 ring-[#22D3EE]/40'
+                            : 'bg-[#13181D] border-slate-700/60 hover:border-slate-500/70'
+                        } ${highlighted ? 'opacity-100' : 'opacity-30'}`}
                       >
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="flex items-center gap-1.5 min-w-0">
-                            <span
-                              className={`w-2 h-2 rounded-full shrink-0 ${
-                                w.isRunning ? 'bg-[#22D3EE] shadow-[0_0_6px_#22D3EE]' : 'bg-slate-600'
-                              }`}
-                            />
-                            {w.inst.workload_kind === 'vm' ? (
-                              <Monitor className="w-3 h-3 text-[#FF7A1A] shrink-0" />
-                            ) : w.inst.workload_kind === 'oci' ? (
-                              <Box className="w-3 h-3 text-[#22D3EE] shrink-0" />
-                            ) : (
-                              <Layers className="w-3 h-3 text-slate-400 shrink-0" />
-                            )}
-                            <span className="font-semibold text-xs text-slate-100 truncate">{w.inst.name}</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 font-mono text-xs font-bold text-white truncate">
+                            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: fab.accent }} />
+                            {fab.label}
                           </span>
-                          <span className="text-[9px] font-mono text-slate-400 shrink-0">
-                            {memberShortLabel(w.member)}
+                          <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#0B0D10] text-slate-300 border border-slate-700/60">
+                            {fab.kind}
                           </span>
                         </div>
-
-                        <div className="flex items-center justify-between gap-1 mt-1 text-[10px] font-mono">
-                          <span className="text-slate-400 truncate">
-                            {w.primaryIP || (w.isRunning ? w.nics[0]?.fabricId : 'stopped')}
-                          </span>
-                          {w.isRunning && (
-                            <span className="shrink-0 text-slate-300">
-                              <span className="text-[#FFA23A]">{w.cpuPct.toFixed(1)}%</span> ·{' '}
-                              <span className="text-[#22D3EE]">{formatBytes(w.memUsed)}</span>
-                            </span>
-                          )}
+                        <div className="flex items-center justify-between mt-1.5 text-[10px] font-mono text-slate-400">
+                          <span className="truncate">{fab.cidr || 'L2 isolated'}</span>
+                          <span className="text-[#22D3EE] font-semibold shrink-0">{fab.workloads.length} ports</span>
                         </div>
-
-                        {w.proxies.length > 0 && (
-                          <div className="flex flex-wrap gap-1 mt-1">
-                            {w.proxies.slice(0, 2).map((p) => (
-                              <span
-                                key={p.name}
-                                className="text-[9px] font-mono px-1 py-0.25 rounded bg-[#FF7A1A]/12 text-[#FFA23A] border border-[#FF7A1A]/30"
-                              >
-                                {p.shortLabel}
-                              </span>
-                            ))}
-                            {w.proxies.length > 2 && (
-                              <span className="text-[9px] font-mono text-slate-400">+{w.proxies.length - 2}</span>
-                            )}
-                          </div>
-                        )}
                       </button>
                     );
                   })}
                 </div>
+              </section>
+              <div className="flex items-center justify-center gap-3 text-[10px] font-mono text-slate-500 select-none">
+                <div className="h-px flex-1 bg-gradient-to-r from-transparent via-slate-700/70 to-transparent" />
+                <span>▼ NIC / VLAN / PROXY ATTACHMENTS ▼</span>
+                <div className="h-px flex-1 bg-gradient-to-r from-transparent via-slate-700/70 to-transparent" />
               </div>
-            );
-          })}
-        </div>
-      </section>
+            </>
+          )}
 
-      {/* Connector Arrow Divider */}
-      <div className="flex items-center justify-center gap-3 text-[10px] font-mono text-slate-500 select-none">
-        <div className="h-px flex-1 bg-gradient-to-r from-transparent via-slate-700/70 to-transparent" />
-        <span>▼ CLUSTER PLACEMENT & LOCAL ZFS STORAGE ▼</span>
-        <div className="h-px flex-1 bg-gradient-to-r from-transparent via-slate-700/70 to-transparent" />
-      </div>
+          {/* MAIN BOUNDARY CARDS: REAL INCUS LOGICAL CONSTRUCTS */}
+          <section className="space-y-2">
+            <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em] text-slate-400">
+              <span className="px-1.5 py-0.5 rounded bg-[#1B2229] text-[#FF7A1A] border border-slate-700/70">BOUNDARIES</span>
+              <span>Logical Construct — {BOUNDARY_META[boundaryMode].label}</span>
+              <div className="flex-1 h-px bg-slate-800" />
+            </div>
 
-      {/* TIER 3: PHYSICAL CLUSTER MEMBERS & ZFS POOLS */}
-      <section className="space-y-2">
-        <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em] text-slate-400">
-          <span className="px-1.5 py-0.5 rounded bg-[#1B2229] text-[#34D399] border border-slate-700/70">TIER 3</span>
-          <span>Physical Incus Cluster Members & Local ZFS Pools</span>
-          <div className="flex-1 h-px bg-slate-800" />
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          {members.map((m) => {
-            const active = focusMember === m.name;
-            const highlighted = isMemberHighlighted(m);
-            const ramPct = m.memTotal > 0 ? Math.min(100, (m.memUsed / m.memTotal) * 100) : 0;
-            const zfsPct = m.storageTotal > 0 ? Math.min(100, (m.storageUsed / m.storageTotal) * 100) : 0;
-            const upCount = m.workloads.filter((w) => w.isRunning).length;
+            <div className="grid grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-3.5">
+              {groups.map((grp) => {
+                const grpActive = focusBoundary === grp.id;
+                const grpHighlighted = isGroupHighlighted(grp);
+                return (
+                  <div
+                    key={grp.id}
+                    className={`rounded-xl bg-[#13181D] border transition overflow-hidden flex flex-col ${
+                      grpActive
+                        ? 'border-[#FF7A1A] ring-1 ring-[#FF7A1A]/40'
+                        : 'border-slate-700/60'
+                    } ${grpHighlighted ? 'opacity-100' : 'opacity-30'}`}
+                  >
+                    <button
+                      onClick={() => setFocusBoundary((prev) => (prev === grp.id ? null : grp.id))}
+                      className="w-full text-left px-3.5 py-2.5 bg-[#0E1216] border-b border-slate-700/60 flex items-start justify-between gap-2 hover:bg-[#161D24] transition cursor-pointer"
+                      style={{ borderTop: `3px solid ${grp.accent}` }}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold font-mono text-sm text-white truncate">{grp.title}</span>
+                          {grp.kindBadge && (
+                            <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#0B0D10] text-slate-300 border border-slate-700/70 shrink-0">
+                              {grp.kindBadge}
+                            </span>
+                          )}
+                          <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#1B2229] text-[#22D3EE] border border-slate-700/60 shrink-0">
+                            {grp.runningCount}/{grp.workloads.length} UP
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">{grp.subtitle}</div>
+                      </div>
+                      <div className="text-right font-mono text-[10px] shrink-0">
+                        <div className="text-[#22D3EE] font-semibold">{formatBytes(grp.totalRam)}</div>
+                        <div className="text-[#FFA23A]">{grp.totalCpu.toFixed(1)}% CPU</div>
+                      </div>
+                    </button>
 
-            return (
-              <button
-                key={m.name}
-                onClick={() => setFocusMember((prev) => (prev === m.name ? null : m.name))}
-                className={`text-left p-4 rounded-xl border transition cursor-pointer ${
-                  active
-                    ? 'bg-[#1B2229] border-[#FF7A1A] ring-1 ring-[#FF7A1A]/40'
-                    : 'bg-[#13181D] border-slate-700/60 hover:border-slate-500/70'
-                } ${highlighted ? 'opacity-100' : 'opacity-30'}`}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Server className={`w-4 h-4 ${m.isLeader ? 'text-[#FF7A1A]' : 'text-[#22D3EE]'}`} />
-                    <span className="font-bold text-sm text-white">{m.name}</span>
-                    {m.isLeader && (
-                      <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#FF7A1A]/15 text-[#FFA23A] border border-[#FF7A1A]/40">
-                        ★ Leader
-                      </span>
-                    )}
+                    <div className="px-3.5 py-1.5 bg-[#10151B] border-b border-slate-800 flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono">
+                      <div className="flex flex-wrap items-center gap-1">
+                        {grp.fabrics.slice(0, 4).map((fid) => (
+                          <span
+                            key={fid}
+                            className="px-1.5 py-0.5 rounded bg-[#1B2229] text-slate-300 border border-slate-700/50"
+                          >
+                            {fid}
+                          </span>
+                        ))}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {grp.members.map((mn) => (
+                          <span
+                            key={mn}
+                            className="px-1.5 py-0.5 rounded bg-[#22D3EE]/10 text-[#22D3EE] border border-[#22D3EE]/30"
+                          >
+                            {compactHostLabel(mn)}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {grp.workloads.map((w) => {
+                        const hi = isWorkloadHighlighted(w);
+                        const isSel = selectedKey === w.key;
+                        return (
+                          <button
+                            key={w.key}
+                            onClick={() => setSelectedKey(w.key)}
+                            className={`text-left px-2.5 py-2 rounded-lg border transition cursor-pointer ${
+                              isSel
+                                ? 'bg-[#1F2934] border-[#FFC45C] ring-1 ring-[#FFC45C]/40'
+                                : 'bg-[#0E1216]/90 border-slate-800 hover:border-slate-600 hover:bg-[#182028]'
+                            } ${hi ? 'opacity-100' : 'opacity-25'}`}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${
+                                    w.isRunning ? 'bg-[#22D3EE] shadow-[0_0_6px_#22D3EE]' : 'bg-slate-600'
+                                  }`}
+                                />
+                                {w.inst.workload_kind === 'vm' ? (
+                                  <Monitor className="w-3 h-3 text-[#FF7A1A] shrink-0" />
+                                ) : w.inst.workload_kind === 'oci' ? (
+                                  <Box className="w-3 h-3 text-[#22D3EE] shrink-0" />
+                                ) : (
+                                  <Layers className="w-3 h-3 text-slate-400 shrink-0" />
+                                )}
+                                <span className="font-semibold text-xs text-slate-100 truncate">{w.inst.name}</span>
+                              </span>
+                              <span className="text-[9px] font-mono text-slate-400 shrink-0">
+                                {compactHostLabel(w.member)}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-1 mt-1 text-[10px] font-mono">
+                              <span className="text-slate-400 truncate">
+                                {w.primaryIP || (w.isRunning ? w.nics[0]?.fabricId : 'stopped')}
+                              </span>
+                              {w.isRunning && (
+                                <span className="shrink-0 text-slate-300">
+                                  <span className="text-[#FFA23A]">{w.cpuPct.toFixed(1)}%</span> ·{' '}
+                                  <span className="text-[#22D3EE]">{formatBytes(w.memUsed)}</span>
+                                </span>
+                              )}
+                            </div>
+
+                            {w.proxies.length > 0 && (
+                              <div className="flex flex-wrap gap-1 mt-1">
+                                {w.proxies.slice(0, 2).map((p) => (
+                                  <span
+                                    key={p.name}
+                                    className="text-[9px] font-mono px-1 py-0.25 rounded bg-[#FF7A1A]/12 text-[#FFA23A] border border-[#FF7A1A]/30"
+                                  >
+                                    {p.shortLabel}
+                                  </span>
+                                ))}
+                                {w.proxies.length > 2 && (
+                                  <span className="text-[9px] font-mono text-slate-400">+{w.proxies.length - 2}</span>
+                                )}
+                              </div>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                  <span className="text-[10px] font-mono text-[#22D3EE] font-semibold">
-                    {upCount}/{m.workloads.length} UP
-                  </span>
-                </div>
+                );
+              })}
+            </div>
+          </section>
 
-                <div className="text-[10px] font-mono text-slate-400 mt-1 flex items-center justify-between">
-                  <span>{m.url.replace(/^https?:\/\//, '')}</span>
-                  <span>{m.cpuTotal} CPU threads</span>
-                </div>
+          {/* PHYSICAL CLUSTER MEMBERS (omitted when boundaries already ARE Physical Hosts) */}
+          {boundaryMode !== 'member' && (
+            <>
+              <div className="flex items-center justify-center gap-3 text-[10px] font-mono text-slate-500 select-none">
+                <div className="h-px flex-1 bg-gradient-to-r from-transparent via-slate-700/70 to-transparent" />
+                <span>▼ CLUSTER PLACEMENT & LOCAL ZFS STORAGE ▼</span>
+                <div className="h-px flex-1 bg-gradient-to-r from-transparent via-slate-700/70 to-transparent" />
+              </div>
 
-                <div className="mt-3 space-y-2 text-[10px] font-mono">
-                  <div>
-                    <div className="flex justify-between text-slate-300 mb-0.5">
-                      <span>RAM</span>
-                      <span>
-                        {formatBytes(m.memUsed)} / {formatBytes(m.memTotal)} ({ramPct.toFixed(0)}%)
-                      </span>
-                    </div>
-                    <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                      <div className="h-full bg-[#22D3EE]" style={{ width: `${ramPct}%` }} />
-                    </div>
-                  </div>
-                  <div>
-                    <div className="flex justify-between text-slate-300 mb-0.5">
-                      <span>ZFS Pool</span>
-                      <span>
-                        {formatBytes(m.storageUsed)} / {formatBytes(m.storageTotal)} ({zfsPct.toFixed(0)}%)
-                      </span>
-                    </div>
-                    <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                      <div className="h-full bg-[#FF7A1A]" style={{ width: `${zfsPct}%` }} />
-                    </div>
-                  </div>
+              <section className="space-y-2">
+                <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em] text-slate-400">
+                  <span className="px-1.5 py-0.5 rounded bg-[#1B2229] text-[#34D399] border border-slate-700/70">HOSTS</span>
+                  <span>Physical Incus Cluster Members & Local ZFS Pools</span>
+                  <div className="flex-1 h-px bg-slate-800" />
                 </div>
-              </button>
-            );
-          })}
-        </div>
-      </section>
-      </>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {members.map((m) => {
+                    const active = focusMember === m.name;
+                    const highlighted = isMemberHighlighted(m);
+                    const ramPct = m.memTotal > 0 ? Math.min(100, (m.memUsed / m.memTotal) * 100) : 0;
+                    const zfsPct = m.storageTotal > 0 ? Math.min(100, (m.storageUsed / m.storageTotal) * 100) : 0;
+                    const upCount = m.workloads.filter((w) => w.isRunning).length;
+
+                    return (
+                      <button
+                        key={m.name}
+                        onClick={() => setFocusMember((prev) => (prev === m.name ? null : m.name))}
+                        className={`text-left p-4 rounded-xl border transition cursor-pointer ${
+                          active
+                            ? 'bg-[#1B2229] border-[#FF7A1A] ring-1 ring-[#FF7A1A]/40'
+                            : 'bg-[#13181D] border-slate-700/60 hover:border-slate-500/70'
+                        } ${highlighted ? 'opacity-100' : 'opacity-30'}`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Server className={`w-4 h-4 ${m.isLeader ? 'text-[#FF7A1A]' : 'text-[#22D3EE]'}`} />
+                            <span className="font-bold text-sm text-white">{m.name}</span>
+                            {m.isLeader && (
+                              <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#FF7A1A]/15 text-[#FFA23A] border border-[#FF7A1A]/40">
+                                ★ Leader
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10px] font-mono text-[#22D3EE] font-semibold">
+                            {upCount}/{m.workloads.length} UP
+                          </span>
+                        </div>
+
+                        <div className="text-[10px] font-mono text-slate-400 mt-1 flex items-center justify-between">
+                          <span>{m.url.replace(/^https?:\/\//, '')}</span>
+                          <span>{m.cpuTotal} CPU threads</span>
+                        </div>
+
+                        <div className="mt-3 space-y-2 text-[10px] font-mono">
+                          <div>
+                            <div className="flex justify-between text-slate-300 mb-0.5">
+                              <span>RAM</span>
+                              <span>
+                                {formatBytes(m.memUsed)} / {formatBytes(m.memTotal)} ({ramPct.toFixed(0)}%)
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                              <div className="h-full bg-[#22D3EE]" style={{ width: `${ramPct}%` }} />
+                            </div>
+                          </div>
+                          <div>
+                            <div className="flex justify-between text-slate-300 mb-0.5">
+                              <span>ZFS Pool</span>
+                              <span>
+                                {formatBytes(m.storageUsed)} / {formatBytes(m.storageTotal)} ({zfsPct.toFixed(0)}%)
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                              <div className="h-full bg-[#FF7A1A]" style={{ width: `${zfsPct}%` }} />
+                            </div>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            </>
+          )}
+        </>
       )}
 
       {/* Workload Inspector Drawer */}
@@ -1229,7 +1280,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
                 <h3 className="font-bold text-sm text-white truncate">{selectedWorkload.inst.name}</h3>
               </div>
               <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                {selectedWorkload.stackName} · <span className="text-[#22D3EE]">{selectedWorkload.member}</span>
+                project:{selectedWorkload.project} · <span className="text-[#22D3EE]">{selectedWorkload.member}</span>
               </div>
             </div>
             <button
@@ -1260,20 +1311,45 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
               </div>
             </div>
 
+            {/* Real Incus Profiles Stack */}
+            <div className="p-3 rounded-lg bg-[#13181D] border border-slate-700/50 space-y-1.5 text-[11px]">
+              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                Applied Incus Profiles (Precedence Order)
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {selectedWorkload.profiles.map((p, i) => (
+                  <span
+                    key={p}
+                    className={`px-2 py-0.5 rounded font-mono text-[10px] border ${
+                      i === selectedWorkload.profiles.length - 1
+                        ? 'bg-[#FF7A1A]/15 text-[#FFA23A] border-[#FF7A1A]/40 font-semibold'
+                        : 'bg-[#0B0D10] text-slate-300 border-slate-700/70'
+                    }`}
+                  >
+                    {p}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {/* Real Network Attachments */}
             <div className="p-3 rounded-lg bg-[#13181D] border border-slate-700/50 space-y-1.5 text-[11px]">
               <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-1">
                 Network Attachments
               </div>
               {selectedWorkload.nics.map((n) => (
-                <div key={n.iface} className="flex justify-between font-mono">
+                <div key={n.iface} className="flex justify-between gap-2 font-mono">
                   <span className="text-slate-400">{n.iface}</span>
-                  <span className="text-[#22D3EE]">{n.fabricLabel}</span>
+                  <span className="text-right">
+                    <span className="text-[#22D3EE]">{n.fabricLabel}</span>
+                    {n.ipv4 && <span className="text-slate-400 ml-1.5">({n.ipv4})</span>}
+                  </span>
                 </div>
               ))}
               {selectedWorkload.allIPs.length > 0 && (
                 <div className="flex justify-between font-mono pt-1 border-t border-slate-800">
-                  <span className="text-slate-400">IPv4</span>
-                  <span className="text-slate-100">{selectedWorkload.allIPs.join(', ')}</span>
+                  <span className="text-slate-400">All IPv4</span>
+                  <span className="text-slate-100 text-right">{selectedWorkload.allIPs.join(', ')}</span>
                 </div>
               )}
             </div>

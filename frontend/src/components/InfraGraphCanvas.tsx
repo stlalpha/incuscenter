@@ -29,6 +29,8 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '../api';
 
+export type BoundaryMode = 'network' | 'profile' | 'member' | 'project';
+
 export interface DiagramProxy {
   name: string;
   listen: string;
@@ -41,6 +43,7 @@ export interface DiagramNic {
   fabricId: string;
   fabricLabel: string;
   vlan?: string;
+  ipv4?: string;
 }
 
 export interface DiagramWorkload {
@@ -50,8 +53,9 @@ export interface DiagramWorkload {
   status: string;
   isRunning: boolean;
   member: string;
-  stackId: string;
-  stackName: string;
+  project: string;
+  profiles: string[];
+  primaryFabricId: string;
   primaryIP: string;
   allIPs: string[];
   nics: DiagramNic[];
@@ -71,8 +75,11 @@ export interface DiagramFabric {
 
 export interface DiagramGroup {
   id: string;
+  /** Real logical entity ID: fabricId in network mode, profile name in profile mode, host name in member mode, project name in project mode */
+  entityId: string;
   title: string;
   subtitle: string;
+  kindBadge?: string;
   accent: string;
   workloads: DiagramWorkload[];
   fabrics: string[];
@@ -80,6 +87,8 @@ export interface DiagramGroup {
   runningCount: number;
   totalRam: number;
   totalCpu: number;
+  /** Optional physical host telemetry when boundaryMode === 'member' */
+  memberMeta?: DiagramMember;
 }
 
 export interface DiagramMember {
@@ -97,6 +106,7 @@ export interface DiagramMember {
 }
 
 interface InfraGraphCanvasProps {
+  boundaryMode: BoundaryMode;
   fabrics: DiagramFabric[];
   groups: DiagramGroup[];
   members: DiagramMember[];
@@ -106,15 +116,13 @@ interface InfraGraphCanvasProps {
 
 type EdgeDensity = 'trunks' | 'detailed';
 
-function memberShort(name: string): string {
-  if (name === 'inkydinkydoo') return 'inky1';
-  if (name === 'inkdinkytoo') return 'inky2';
-  if (name === 'inkydinkythree') return 'inky3';
-  return name.length > 10 ? name.slice(0, 10) : name;
+function compactHostLabel(name: string): string {
+  if (name.length <= 14) return name;
+  return `${name.slice(0, 12)}…`;
 }
 
 // =========================================================================
-// Custom Architecture Diagram Node Components (Lucidchart / Eraser style)
+// Custom Architecture Diagram Node Components
 // =========================================================================
 
 const IngressNode: React.FC<NodeProps> = ({ data }) => {
@@ -127,7 +135,7 @@ const IngressNode: React.FC<NodeProps> = ({ data }) => {
       style={{
         borderColor: d.active ? '#FFC45C' : d.accent,
         boxShadow: d.active ? `0 0 22px ${d.accent}66` : '0 6px 20px rgba(0,0,0,0.55)',
-        width: 260,
+        width: 268,
       }}
     >
       <div className="flex items-center gap-2.5">
@@ -160,7 +168,7 @@ const FabricNode: React.FC<NodeProps> = ({ data }) => {
       style={{
         borderColor: d.active ? '#FFC45C' : d.accent,
         boxShadow: d.active ? `0 0 22px ${d.accent}66` : '0 6px 18px rgba(0,0,0,0.5)',
-        width: 240,
+        width: 244,
       }}
     >
       <Handle type="target" position={Position.Top} className="!w-2.5 !h-2.5 !bg-slate-400 !border-0" />
@@ -184,52 +192,94 @@ const FabricNode: React.FC<NodeProps> = ({ data }) => {
   );
 };
 
-const StackFrameNode: React.FC<NodeProps> = ({ data }) => {
+const BoundaryFrameNode: React.FC<NodeProps> = ({ data }) => {
   const d = data as {
     title: string;
     subtitle: string;
+    kindBadge?: string;
     accent: string;
     runningCount: number;
     totalCount: number;
     totalRam: number;
     totalCpu: number;
+    memberMeta?: DiagramMember;
     dimmed?: boolean;
     active?: boolean;
   };
+  const m = d.memberMeta;
+  const ramPct = m && m.memTotal > 0 ? Math.min(100, (m.memUsed / m.memTotal) * 100) : 0;
+  const zfsPct = m && m.storageTotal > 0 ? Math.min(100, (m.storageUsed / m.storageTotal) * 100) : 0;
+
   return (
     <div
-      className={`w-full h-full rounded-2xl border-2 border-dashed bg-[#0D1218]/82 transition-opacity ${
+      className={`w-full h-full rounded-2xl border-2 border-dashed bg-[#0D1218]/84 transition-opacity ${
         d.dimmed ? 'opacity-22' : 'opacity-100'
       }`}
       style={{
-        borderColor: d.active ? '#FFC45C' : `${d.accent}99`,
+        borderColor: d.active ? '#FFC45C' : `${d.accent}AA`,
         boxShadow: d.active ? `0 0 32px ${d.accent}44` : '0 14px 36px rgba(0,0,0,0.55)',
       }}
     >
-      <Handle type="target" position={Position.Top} className="!w-3 !h-3 !bg-[#22D3EE] !border-0" />
+      <Handle type="target" position={Position.Top} id="t" style={{ left: '42%' }} className="!w-3 !h-3 !bg-[#22D3EE] !border-0" />
+      <Handle type="source" position={Position.Top} id="ts" style={{ left: '58%' }} className="!w-2.5 !h-2.5 !bg-[#34D399] !border-0" />
+      <Handle type="target" position={Position.Left} id="l" className="!w-2.5 !h-2.5 !bg-amber-400 !border-0" />
       <div
-        className="px-4 py-3 rounded-t-[14px] flex items-center justify-between gap-3 border-b"
+        className="px-4 py-3 rounded-t-[14px] border-b"
         style={{
-          background: `linear-gradient(90deg, ${d.accent}2B 0%, rgba(13,18,24,0.95) 75%)`,
+          background: `linear-gradient(90deg, ${d.accent}2B 0%, rgba(13,18,24,0.96) 78%)`,
           borderColor: `${d.accent}55`,
         }}
       >
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="w-3 h-3 rounded-sm shrink-0" style={{ backgroundColor: d.accent }} />
-            <span className="font-bold text-sm uppercase tracking-wider text-white truncate">{d.title}</span>
-            <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-[#090D12] text-slate-200 border border-slate-700/70">
-              {d.runningCount}/{d.totalCount}
-            </span>
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="w-3 h-3 rounded-sm shrink-0" style={{ backgroundColor: d.accent }} />
+              <span className="font-bold text-sm tracking-wide text-white truncate font-mono">{d.title}</span>
+              {d.kindBadge && (
+                <span className="text-[9.5px] font-mono uppercase px-1.5 py-0.5 rounded bg-[#090D12] text-slate-200 border border-slate-600/70 shrink-0">
+                  {d.kindBadge}
+                </span>
+              )}
+              <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-[#090D12] text-[#22D3EE] border border-slate-700/70 shrink-0">
+                {d.runningCount}/{d.totalCount}
+              </span>
+            </div>
+            <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">{d.subtitle}</div>
           </div>
-          <div className="text-[11px] text-slate-400 truncate mt-0.5">{d.subtitle}</div>
+          <div className="text-right font-mono text-[11px] shrink-0">
+            <div className="text-[#22D3EE] font-semibold">{formatBytes(d.totalRam)}</div>
+            <div className="text-[#FFA23A]">{d.totalCpu.toFixed(1)}%</div>
+          </div>
         </div>
-        <div className="text-right font-mono text-[11px] shrink-0">
-          <div className="text-[#22D3EE] font-semibold">{formatBytes(d.totalRam)}</div>
-          <div className="text-[#FFA23A]">{d.totalCpu.toFixed(1)}%</div>
-        </div>
+        {m && (
+          <div className="grid grid-cols-2 gap-3 mt-2.5 pt-2 border-t border-slate-800/80 text-[10px] font-mono">
+            <div>
+              <div className="flex justify-between text-slate-300">
+                <span>Host RAM ({m.cpuTotal}c)</span>
+                <span>
+                  {formatBytes(m.memUsed)} / {formatBytes(m.memTotal)}
+                </span>
+              </div>
+              <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden mt-0.5">
+                <div className="h-full bg-[#22D3EE]" style={{ width: `${ramPct}%` }} />
+              </div>
+            </div>
+            <div>
+              <div className="flex justify-between text-slate-300">
+                <span>Local ZFS</span>
+                <span>
+                  {formatBytes(m.storageUsed)} / {formatBytes(m.storageTotal)}
+                </span>
+              </div>
+              <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden mt-0.5">
+                <div className="h-full bg-[#FF7A1A]" style={{ width: `${zfsPct}%` }} />
+              </div>
+            </div>
+          </div>
+        )}
       </div>
-      <Handle type="source" position={Position.Bottom} className="!w-3 !h-3 !bg-[#FF7A1A] !border-0" />
+      <Handle type="source" position={Position.Right} id="r" className="!w-2.5 !h-2.5 !bg-amber-400 !border-0" />
+      <Handle type="source" position={Position.Bottom} id="b" className="!w-3 !h-3 !bg-[#FF7A1A] !border-0" />
     </div>
   );
 };
@@ -237,17 +287,21 @@ const StackFrameNode: React.FC<NodeProps> = ({ data }) => {
 const WorkloadBoxNode: React.FC<NodeProps> = ({ data }) => {
   const d = data as {
     workload: DiagramWorkload;
+    boundaryMode: BoundaryMode;
     selected?: boolean;
     dimmed?: boolean;
   };
   const w = d.workload;
+  const secondaryNics = w.nics.filter((n) => n.fabricId !== w.primaryFabricId);
+  const nonDefaultProfiles = w.profiles.filter((p) => p !== 'default');
+
   return (
     <div
       className={`px-3 py-2.5 rounded-xl border bg-[#141C25] transition-opacity ${
         d.dimmed ? 'opacity-20' : 'opacity-100'
       }`}
       style={{
-        width: 224,
+        width: 232,
         borderColor: d.selected ? '#FFC45C' : w.isRunning ? 'rgba(148,184,204,0.32)' : 'rgba(71,85,105,0.45)',
         boxShadow: d.selected ? '0 0 18px rgba(255,196,92,0.5)' : '0 3px 8px rgba(0,0,0,0.45)',
       }}
@@ -270,9 +324,11 @@ const WorkloadBoxNode: React.FC<NodeProps> = ({ data }) => {
           )}
           <span className="font-semibold text-xs text-white truncate">{w.name}</span>
         </span>
-        <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-[#0B0F14] text-[#22D3EE] border border-slate-700/60 shrink-0">
-          {memberShort(w.member)}
-        </span>
+        {d.boundaryMode !== 'member' && (
+          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[#0B0F14] text-[#22D3EE] border border-slate-700/60 shrink-0">
+            {compactHostLabel(w.member)}
+          </span>
+        )}
       </div>
       <div className="flex items-center justify-between mt-1.5 text-[10px] font-mono">
         <span className="text-slate-400 truncate">{w.primaryIP || (w.isRunning ? w.nics[0]?.fabricId : 'stopped')}</span>
@@ -284,8 +340,28 @@ const WorkloadBoxNode: React.FC<NodeProps> = ({ data }) => {
           </span>
         )}
       </div>
-      {w.proxies.length > 0 && (
+
+      {/* Show real secondary NIC bridges, proxies, or profile tags */}
+      {(w.proxies.length > 0 || (d.boundaryMode === 'network' && secondaryNics.length > 0) || (d.boundaryMode === 'profile' && nonDefaultProfiles.length > 1)) && (
         <div className="flex flex-wrap gap-1 mt-1.5">
+          {d.boundaryMode === 'network' &&
+            secondaryNics.slice(0, 2).map((sn) => (
+              <span
+                key={sn.iface}
+                className="text-[9px] font-mono px-1.5 py-0.25 rounded bg-[#34D399]/14 text-[#34D399] border border-[#34D399]/35"
+              >
+                +{sn.iface}:{sn.fabricId}
+              </span>
+            ))}
+          {d.boundaryMode === 'profile' &&
+            nonDefaultProfiles.slice(0, 1).map((p) => (
+              <span
+                key={p}
+                className="text-[9px] font-mono px-1.5 py-0.25 rounded bg-[#A78BFA]/14 text-[#C4B5FD] border border-[#A78BFA]/35 truncate max-w-[120px]"
+              >
+                {nonDefaultProfiles.length} profiles
+              </span>
+            ))}
           {w.proxies.slice(0, 2).map((p) => (
             <span
               key={p.name}
@@ -298,6 +374,7 @@ const WorkloadBoxNode: React.FC<NodeProps> = ({ data }) => {
           {w.proxies.length > 2 && <span className="text-[9px] font-mono text-slate-400">+{w.proxies.length - 2}</span>}
         </div>
       )}
+
       <Handle type="source" position={Position.Right} id="r" className="!w-2 !h-2 !bg-[#FFA23A] !border-0" />
       <Handle type="source" position={Position.Bottom} id="b" className="!w-2 !h-2 !bg-[#FF7A1A] !border-0" />
     </div>
@@ -427,7 +504,7 @@ const BusEdge: React.FC<EdgeProps> = ({
 const NODE_TYPES = {
   ingressNode: IngressNode,
   fabricNode: FabricNode,
-  stackFrame: StackFrameNode,
+  boundaryFrame: BoundaryFrameNode,
   workloadBox: WorkloadBoxNode,
   hostChassis: HostChassisNode,
 };
@@ -436,19 +513,19 @@ const EDGE_TYPES = {
   bus: BusEdge,
 };
 
-// Re-fits viewport cleanly whenever the user filters to a single stack or resets to All
 const AutoFitOnFilter: React.FC<{ triggerKey: string }> = ({ triggerKey }) => {
   const { fitView } = useReactFlow();
   useEffect(() => {
     const id = window.setTimeout(() => {
-      fitView({ padding: 0.14, duration: 350 });
-    }, 40);
+      fitView({ padding: 0.12, duration: 350 });
+    }, 45);
     return () => window.clearTimeout(id);
   }, [triggerKey, fitView]);
   return null;
 };
 
 const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
+  boundaryMode,
   fabrics,
   groups,
   members,
@@ -457,16 +534,27 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
 }) => {
   const [edgeDensity, setEdgeDensity] = useState<EdgeDensity>('trunks');
   const [showEdgeLabels, setShowEdgeLabels] = useState(true);
-  const [isolateStackId, setIsolateStackId] = useState<string>('all');
+  const [isolateGroupId, setIsolateGroupId] = useState<string>('all');
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
+
+  // Reset isolation pill whenever boundary mode switches so we never isolate a stale ID
+  useEffect(() => {
+    setIsolateGroupId('all');
+    setFocusedNodeId(null);
+  }, [boundaryMode]);
 
   const { nodes, edges } = useMemo(() => {
     const outNodes: Node[] = [];
     const outEdges: Edge[] = [];
 
-    // Filter down cleanly when isolating a single project/stack
+    // Avoid redundant duplicate tiers:
+    // - In `network` mode, the dashed frames ARE the Network/VLAN domains (no duplicate Fabric switch row above!)
+    // - In `member` mode, the dashed frames ARE the Physical Cluster Members (no duplicate Host Chassis row below!)
+    const showFabricTier = boundaryMode !== 'network';
+    const showHostTier = boundaryMode !== 'member';
+
     const visibleGroups =
-      isolateStackId === 'all' ? groups : groups.filter((g) => g.id === isolateStackId);
+      isolateGroupId === 'all' ? groups : groups.filter((g) => g.id === isolateGroupId);
 
     const visibleFabricSet = new Set<string>();
     const visibleMemberSet = new Set<string>();
@@ -476,11 +564,11 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
     }
 
     const activeFabrics =
-      isolateStackId === 'all' ? fabrics : fabrics.filter((f) => visibleFabricSet.has(f.id));
+      isolateGroupId === 'all' ? fabrics : fabrics.filter((f) => visibleFabricSet.has(f.id));
     const activeMembers =
-      isolateStackId === 'all' ? members : members.filter((m) => visibleMemberSet.has(m.name));
+      isolateGroupId === 'all' ? members : members.filter((m) => visibleMemberSet.has(m.name));
 
-    // Index all visible workloads by IPv4 for auto-detected inter-service proxy peer links
+    // Index visible workloads by IPv4 for real inter-service proxy peer links
     const ipToWorkload = new Map<string, DiagramWorkload>();
     const allWorkloads: DiagramWorkload[] = [];
     for (const g of visibleGroups) {
@@ -490,41 +578,41 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
       }
     }
 
-    // ---- Generous Architecture Spacing (zero boxes crossing routing highways!) ----
-    const CARD_W = 224;
-    const CARD_H = 86;
+    // ---- Generous Architecture Spacing ----
+    const CARD_W = 232;
+    const CARD_H = 88;
     const PAD_X = 24;
-    const PAD_TOP = 76;
+    const PAD_TOP = boundaryMode === 'member' ? 124 : 78;
     const PAD_BOT = 24;
     const GAP_X = 20;
     const GAP_Y = 18;
-    const GROUP_GAP_X = 120;
+    const GROUP_GAP_X = 128;
 
-    // Order Stack Groups by their primary physical host cluster affinity so lines drop straight down!
-    // Put inkydinkythree stacks (Phoenix, Control) on the LEFT, inkdinkytoo (OVN Edge, Workstation, Backups) CENTER,
-    // inkydinkydoo (Horizon, AS/400, Mainframe) on the RIGHT!
+    // Order boundary frames by physical host affinity so vertical lines drop cleanly straight down
+    const memberIndexMap = new Map(members.map((m, idx) => [m.name, idx]));
     const hostAffinityScore = (g: DiagramGroup): number => {
-      if (g.members.length === 0) return 1;
+      if (g.workloads.length === 0) return 0;
       let sum = 0;
       for (const w of g.workloads) {
-        if (w.member === 'inkydinkythree') sum += 0;
-        else if (w.member === 'inkdinkytoo') sum += 1;
-        else sum += 2;
+        sum += memberIndexMap.get(w.member) ?? 0;
       }
-      return sum / Math.max(1, g.workloads.length);
+      return sum / g.workloads.length;
     };
 
     const orderedGroups = [...visibleGroups].sort((a, b) => {
+      if (boundaryMode === 'member') {
+        return (memberIndexMap.get(a.entityId) ?? 0) - (memberIndexMap.get(b.entityId) ?? 0);
+      }
       const diff = hostAffinityScore(a) - hostAffinityScore(b);
       if (Math.abs(diff) > 0.15) return diff;
       return b.workloads.length - a.workloads.length;
     });
 
-    // Compute exact dimensions for each Stack Frame (SINGLE clean horizontal swimlane row -> zero cross-box wires!)
     const boxLayouts = orderedGroups.map((g) => {
       const cols = g.workloads.length <= 3 ? 1 : g.workloads.length <= 10 ? 2 : 3;
       const rows = Math.max(1, Math.ceil(g.workloads.length / cols));
-      const w = PAD_X * 2 + cols * CARD_W + (cols - 1) * GAP_X;
+      const minW = boundaryMode === 'member' ? 420 : 280;
+      const w = Math.max(minW, PAD_X * 2 + cols * CARD_W + (cols - 1) * GAP_X);
       const h = PAD_TOP + PAD_BOT + rows * CARD_H + (rows - 1) * GAP_Y;
       return { group: g, cols, rows, w, h, x: 0, y: 0, cx: 0 };
     });
@@ -532,27 +620,35 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
     const totalGroupsW =
       boxLayouts.reduce((s, b) => s + b.w, 0) + Math.max(0, boxLayouts.length - 1) * GROUP_GAP_X;
     const fabGap = 100;
-    const totalFabsW = activeFabrics.length * 240 + Math.max(0, activeFabrics.length - 1) * fabGap;
+    const totalFabsW = showFabricTier
+      ? activeFabrics.length * 244 + Math.max(0, activeFabrics.length - 1) * fabGap
+      : 0;
     const hostGap = 280;
-    const totalHostsW = activeMembers.length * 340 + Math.max(0, activeMembers.length - 1) * hostGap;
+    const totalHostsW = showHostTier
+      ? activeMembers.length * 340 + Math.max(0, activeMembers.length - 1) * hostGap
+      : 0;
 
     const canvasW = Math.max(totalGroupsW, totalFabsW, totalHostsW, 1400);
 
-    // Position Tier 2 (Stack Frames) first so Tier 1 (Fabrics) and Tier 3 (Hosts) can barycenter-align directly above/below!
-    const TIER2_Y = 500;
+    // Vertical layout coordinates
+    const TIER0_Y = 0;
+    const TIER1_FAB_Y = 220;
+    const BOUNDARY_Y = showFabricTier ? 510 : 310;
+
+    // Position Boundary Frames in 1 clean horizontal swimlane row
     let curX = (canvasW - totalGroupsW) / 2;
     let maxGroupH = 0;
-    const groupCenterById = new Map<string, number>();
+    const boundaryIdByEntity = new Map<string, string>();
     for (const b of boxLayouts) {
       b.x = curX;
-      b.y = TIER2_Y;
+      b.y = BOUNDARY_Y;
       b.cx = curX + b.w / 2;
-      groupCenterById.set(b.group.id, b.cx);
+      boundaryIdByEntity.set(b.group.entityId, `grp:${b.group.id}`);
       curX += b.w + GROUP_GAP_X;
       if (b.h > maxGroupH) maxGroupH = b.h;
     }
 
-    // Barycenter-order Tier 1 (Fabrics) to align directly above the Stack Groups they serve!
+    // Barycenter-order Fabrics above Boundary Frames
     const fabricBarycenter = (f: DiagramFabric): number => {
       let sum = 0;
       let count = 0;
@@ -566,7 +662,7 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
     };
     const orderedFabrics = [...activeFabrics].sort((a, b) => fabricBarycenter(a) - fabricBarycenter(b));
 
-    // Barycenter-order Tier 3 (Physical Hosts) to align directly below the Stack Groups running on them!
+    // Barycenter-order Physical Hosts below Boundary Frames
     const memberBarycenter = (m: DiagramMember): number => {
       let sum = 0;
       let weight = 0;
@@ -581,91 +677,104 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
     };
     const orderedMembers = [...activeMembers].sort((a, b) => memberBarycenter(a) - memberBarycenter(b));
 
-    // ---- Tier 0: Ingress / Uplinks (y = 0) ----
-    const ingressDefs = [
-      { id: 'ing:lan', label: 'LAN / Trunk Uplink', sub: '192.168.6.0/24 · VLAN 20/30', accent: '#FF7A1A' },
-      { id: 'ing:ovn', label: 'OVN UPLINK (VLAN 20)', sub: 'HA Virtual Router & LB', accent: '#22D3EE' },
-      { id: 'ing:ts', label: 'Tailscale Mesh', sub: '100.x.y.z · Remote Ingress', accent: '#38BDF8' },
+    // ---- Tier 0: External Uplinks & Ingress Gateways ----
+    const hasOvn = fabrics.some((f) => f.kind === 'ovn');
+    const hasTailscale = allWorkloads.some(
+      (w) => w.allIPs.some((ip) => ip.startsWith('100.')) || w.proxies.some((p) => p.listen.includes('100.'))
+    );
+    const ingressDefs: Array<{ id: string; label: string; sub: string; accent: string }> = [
+      { id: 'ing:lan', label: 'Physical LAN / VLAN Trunk', sub: 'Host uplinks, bridges & VLAN tags', accent: '#FF7A1A' },
     ];
-    const ingGap = 220;
-    const ingTotalW = ingressDefs.length * 260 + (ingressDefs.length - 1) * ingGap;
+    if (hasOvn) {
+      ingressDefs.push({ id: 'ing:ovn', label: 'OVN Uplink Router', sub: 'Managed virtual overlay gateway', accent: '#22D3EE' });
+    }
+    if (hasTailscale) {
+      ingressDefs.push({ id: 'ing:ts', label: 'Overlay / Tailscale Mesh', sub: '100.64.0.0/10 CGNAT peer ingress', accent: '#38BDF8' });
+    }
+
+    const ingGap = 240;
+    const ingTotalW = ingressDefs.length * 268 + (ingressDefs.length - 1) * ingGap;
     const ingStartX = (canvasW - ingTotalW) / 2;
     ingressDefs.forEach((ing, i) => {
       outNodes.push({
         id: ing.id,
         type: 'ingressNode',
-        position: { x: ingStartX + i * (260 + ingGap), y: 0 },
+        position: { x: ingStartX + i * (268 + ingGap), y: TIER0_Y },
         data: { label: ing.label, sub: ing.sub, accent: ing.accent },
       });
     });
 
-    // ---- Tier 1: Network Switches / Bridges / VLANs (y = 220) ----
-    const TIER1_Y = 220;
-    const fabStartX = (canvasW - totalFabsW) / 2;
-    orderedFabrics.forEach((f, i) => {
-      const fid = `fab:${f.id}`;
-      outNodes.push({
-        id: fid,
-        type: 'fabricNode',
-        position: { x: fabStartX + i * (240 + fabGap), y: TIER1_Y },
-        data: {
-          label: f.label,
-          kind: f.kind,
-          cidr: f.cidr,
-          count: f.workloadKeys.length,
-          accent: f.accent,
-        },
+    // ---- Optional Tier 1: Network Switches / Fabrics (when boundaryMode !== 'network') ----
+    const fabricById = new Map(orderedFabrics.map((f) => [f.id, f]));
+    if (showFabricTier) {
+      const fabStartX = (canvasW - totalFabsW) / 2;
+      orderedFabrics.forEach((f, i) => {
+        const fid = `fab:${f.id}`;
+        outNodes.push({
+          id: fid,
+          type: 'fabricNode',
+          position: { x: fabStartX + i * (244 + fabGap), y: TIER1_FAB_Y },
+          data: {
+            label: f.label,
+            kind: f.kind,
+            cidr: f.cidr,
+            count: f.workloadKeys.length,
+            accent: f.accent,
+          },
+        });
+
+        const laneDelta = ((i % 5) - 2) * 18;
+        if (f.kind === 'ovn' && hasOvn) {
+          outEdges.push({
+            id: `e:ing-ovn:${fid}`,
+            source: 'ing:ovn',
+            target: fid,
+            type: 'bus',
+            data: { laneDelta, borderRadius: 16 },
+            animated: true,
+            label: showEdgeLabels ? 'OVN Uplink' : undefined,
+            style: { stroke: '#22D3EE', strokeWidth: 2.2 },
+            labelStyle: { fill: '#22D3EE' },
+            markerEnd: { type: MarkerType.ArrowClosed, color: '#22D3EE' },
+          });
+        } else if (f.kind === 'vlan' || f.kind === 'physical' || f.id === 'incusbr0') {
+          outEdges.push({
+            id: `e:ing-lan:${fid}`,
+            source: 'ing:lan',
+            target: fid,
+            type: 'bus',
+            data: { laneDelta, borderRadius: 16 },
+            style: { stroke: f.accent, strokeWidth: 1.8, opacity: 0.78 },
+            markerEnd: { type: MarkerType.ArrowClosed, color: f.accent },
+          });
+        }
       });
+    }
 
-      const laneDelta = ((i % 5) - 2) * 18;
-      if (f.kind === 'ovn') {
-        outEdges.push({
-          id: `e:ing-ovn:${fid}`,
-          source: 'ing:ovn',
-          target: fid,
-          type: 'bus',
-          data: { laneDelta, borderRadius: 16 },
-          animated: true,
-          label: showEdgeLabels ? 'OVN Uplink' : undefined,
-          style: { stroke: '#22D3EE', strokeWidth: 2.2 },
-          labelStyle: { fill: '#22D3EE' },
-          markerEnd: { type: MarkerType.ArrowClosed, color: '#22D3EE' },
-        });
-      } else if (f.kind === 'vlan' || f.kind === 'physical' || f.id === 'incusbr0') {
-        outEdges.push({
-          id: `e:ing-lan:${fid}`,
-          source: 'ing:lan',
-          target: fid,
-          type: 'bus',
-          data: { laneDelta, borderRadius: 16 },
-          style: { stroke: f.accent, strokeWidth: 1.8, opacity: 0.78 },
-          markerEnd: { type: MarkerType.ArrowClosed, color: f.accent },
-        });
-      }
-    });
-
-    // ---- Tier 2: Nested Project / Stack Frames + Child Workload Nodes (y = 500) ----
-    for (const b of boxLayouts) {
+    // ---- Main Boundary Tier: Real Incus Logical Constructs + Child Workloads ----
+    boxLayouts.forEach((b, idx) => {
       const grpNodeId = `grp:${b.group.id}`;
       outNodes.push({
         id: grpNodeId,
-        type: 'stackFrame',
+        type: 'boundaryFrame',
         position: { x: b.x, y: b.y },
         style: { width: b.w, height: b.h },
         data: {
           title: b.group.title,
           subtitle: b.group.subtitle,
+          kindBadge: b.group.kindBadge,
           accent: b.group.accent,
           runningCount: b.group.runningCount,
           totalCount: b.group.workloads.length,
           totalRam: b.group.totalRam,
           totalCpu: b.group.totalCpu,
+          memberMeta: b.group.memberMeta,
         },
       });
 
-      b.group.workloads.forEach((w, idx) => {
-        const col = idx % b.cols;
-        const row = Math.floor(idx / b.cols);
+      b.group.workloads.forEach((w, wIdx) => {
+        const col = wIdx % b.cols;
+        const row = Math.floor(wIdx / b.cols);
         outNodes.push({
           id: `w:${w.key}`,
           type: 'workloadBox',
@@ -677,125 +786,293 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
           },
           data: {
             workload: w,
+            boundaryMode,
             selected: selectedWorkloadKey === w.key,
           },
         });
       });
-    }
 
-    // ---- Tier 3: Physical Cluster Members + Horizontal Dqlite Raft Quorum Bus ----
-    const TIER3_Y = TIER2_Y + maxGroupH + 250;
-    const hostStartX = (canvasW - totalHostsW) / 2;
-    orderedMembers.forEach((m, i) => {
-      outNodes.push({
-        id: `host:${m.name}`,
-        type: 'hostChassis',
-        position: { x: hostStartX + i * (340 + hostGap), y: TIER3_Y },
-        data: { member: m },
-      });
-      if (i > 0) {
+      // In `network` mode, wire External Uplinks directly into the Network Domain Boundary Frames!
+      if (boundaryMode === 'network') {
+        const fab = fabrics.find((f) => f.id === b.group.entityId);
+        const laneDelta = ((idx % 5) - 2) * 22;
+        if (fab?.kind === 'ovn' && hasOvn) {
+          outEdges.push({
+            id: `e:ing-ovn:${grpNodeId}`,
+            source: 'ing:ovn',
+            target: grpNodeId,
+            targetHandle: 't',
+            type: 'bus',
+            data: { laneDelta, borderRadius: 18 },
+            animated: true,
+            label: showEdgeLabels ? 'OVN Uplink' : undefined,
+            style: { stroke: '#22D3EE', strokeWidth: 2.3 },
+            labelStyle: { fill: '#22D3EE' },
+            markerEnd: { type: MarkerType.ArrowClosed, color: '#22D3EE' },
+          });
+        } else if (fab && (fab.kind === 'vlan' || fab.kind === 'physical' || fab.id === 'incusbr0')) {
+          outEdges.push({
+            id: `e:ing-lan:${grpNodeId}`,
+            source: 'ing:lan',
+            target: grpNodeId,
+            targetHandle: 't',
+            type: 'bus',
+            data: { laneDelta, borderRadius: 18 },
+            label: showEdgeLabels ? (fab.kind === 'vlan' ? `VLAN ${fab.id.split('vlan')[1] || ''}` : fab.kind === 'physical' ? 'Direct L2' : 'NAT / Bridge') : undefined,
+            style: { stroke: fab.accent, strokeWidth: 2, opacity: 0.85 },
+            labelStyle: { fill: fab.accent },
+            markerEnd: { type: MarkerType.ArrowClosed, color: fab.accent },
+          });
+        }
+      }
+
+      // In `member` mode, wire the horizontal Dqlite 7.8 Raft Quorum Bus directly between the Host Boundary Frames!
+      if (boundaryMode === 'member' && idx > 0) {
+        const prevGrpId = `grp:${boxLayouts[idx - 1].group.id}`;
         outEdges.push({
-          id: `e:dqlite:${orderedMembers[i - 1].name}:${m.name}`,
-          source: `host:${orderedMembers[i - 1].name}`,
+          id: `e:dqlite-frame:${boxLayouts[idx - 1].group.entityId}:${b.group.entityId}`,
+          source: prevGrpId,
           sourceHandle: 'r',
-          target: `host:${m.name}`,
+          target: grpNodeId,
           targetHandle: 'l',
           type: 'straight',
           animated: true,
           label: 'Dqlite 7.8 Raft Quorum',
-          style: { stroke: '#FBBF24', strokeWidth: 2.4, strokeDasharray: '6 5' },
-          labelStyle: { fill: '#FBBF24', fontSize: 11, fontFamily: 'IBM Plex Mono, monospace', fontWeight: 600 },
+          style: { stroke: '#FBBF24', strokeWidth: 2.6, strokeDasharray: '6 5' },
+          labelStyle: { fill: '#FBBF24', fontSize: 11, fontFamily: 'IBM Plex Mono, monospace', fontWeight: 700 },
           labelBgStyle: { fill: '#0B0F14', fillOpacity: 0.94 },
         });
       }
     });
 
-    // ---- Relationship Edges with Staggered Orthogonal Bus Lanes ----
-    const fabricById = new Map(orderedFabrics.map((f) => [f.id, f]));
+    // ---- Cross-Domain Multi-Homed NIC Bridge Wires (in `network` mode) ----
+    if (boundaryMode === 'network') {
+      if (edgeDensity === 'trunks') {
+        // Aggregate secondary-NIC attachments from Domain A -> Domain B (or -> LAN Uplink if physical NIC has no own box)
+        const bridgeCounts = new Map<string, { srcGrp: string; dstNode: string; dstLabel: string; count: number }>();
+        for (const b of boxLayouts) {
+          const srcGrpId = `grp:${b.group.id}`;
+          for (const w of b.group.workloads) {
+            for (const nic of w.nics) {
+              if (nic.fabricId === b.group.entityId) continue;
+              const targetBoundary = boundaryIdByEntity.get(nic.fabricId);
+              const dstNode = targetBoundary || 'ing:lan';
+              if (dstNode === srcGrpId) continue;
+              const key = `${srcGrpId}->${dstNode}`;
+              const existing = bridgeCounts.get(key);
+              if (existing) {
+                existing.count++;
+              } else {
+                bridgeCounts.set(key, {
+                  srcGrp: srcGrpId,
+                  dstNode,
+                  dstLabel: targetBoundary ? nic.fabricLabel : `${nic.fabricId} (LAN)`,
+                  count: 1,
+                });
+              }
+            }
+          }
+        }
+        let bridgeIdx = 0;
+        for (const [k, info] of bridgeCounts.entries()) {
+          if (info.dstNode === 'ing:lan') {
+            outEdges.push({
+              id: `e:multihome:${k}`,
+              source: 'ing:lan',
+              target: info.srcGrp,
+              targetHandle: 't',
+              type: 'bus',
+              data: { laneDelta: -18 - (bridgeIdx++ % 3) * 18, borderRadius: 18 },
+              label: showEdgeLabels ? `${info.count}× dual-NIC (${info.dstLabel})` : undefined,
+              style: { stroke: '#34D399', strokeWidth: 2, strokeDasharray: '6 4', opacity: 0.88 },
+              labelStyle: { fill: '#34D399' },
+              markerEnd: { type: MarkerType.ArrowClosed, color: '#34D399' },
+            });
+          } else {
+            const laneDelta = -58 - (bridgeIdx++ % 5) * 26;
+            outEdges.push({
+              id: `e:multihome:${k}`,
+              source: info.srcGrp,
+              sourceHandle: 'ts',
+              target: info.dstNode,
+              targetHandle: 't',
+              type: 'bus',
+              data: { laneDelta, borderRadius: 18 },
+              label: showEdgeLabels ? `${info.count}× dual-NIC → ${info.dstLabel}` : undefined,
+              style: { stroke: '#34D399', strokeWidth: 2, strokeDasharray: '6 4', opacity: 0.88 },
+              labelStyle: { fill: '#34D399' },
+              markerEnd: { type: MarkerType.ArrowClosed, color: '#34D399' },
+            });
+          }
+        }
+      } else {
+        // Detailed mode: draw each multi-homed guest's secondary NIC wire directly to its peer network boundary
+        let bIdx = 0;
+        for (const b of boxLayouts) {
+          for (const w of b.group.workloads) {
+            for (const nic of w.nics) {
+              if (nic.fabricId === b.group.entityId) continue;
+              const targetBoundary = boundaryIdByEntity.get(nic.fabricId);
+              if (!targetBoundary) {
+                outEdges.push({
+                  id: `e:secnic:${w.key}:${nic.iface}->lan`,
+                  source: 'ing:lan',
+                  target: `w:${w.key}`,
+                  targetHandle: 't',
+                  type: 'bus',
+                  data: { laneDelta: -20 - (bIdx++ % 4) * 18, borderRadius: 14 },
+                  label: showEdgeLabels ? `${nic.iface}:${nic.fabricId}` : undefined,
+                  style: { stroke: '#34D399', strokeWidth: 1.5, strokeDasharray: '4 3', opacity: w.isRunning ? 0.78 : 0.25 },
+                  labelStyle: { fill: '#34D399' },
+                  markerEnd: { type: MarkerType.ArrowClosed, color: '#34D399' },
+                });
+              } else {
+                outEdges.push({
+                  id: `e:secnic:${w.key}:${nic.iface}->${targetBoundary}`,
+                  source: `w:${w.key}`,
+                  sourceHandle: 'r',
+                  target: targetBoundary,
+                  targetHandle: 't',
+                  type: 'bus',
+                  data: { laneDelta: -55 - (bIdx++ % 5) * 18, borderRadius: 14 },
+                  label: showEdgeLabels ? `${nic.iface}:${nic.fabricId}` : undefined,
+                  style: { stroke: '#34D399', strokeWidth: 1.5, strokeDasharray: '4 3', opacity: w.isRunning ? 0.78 : 0.25 },
+                  labelStyle: { fill: '#34D399' },
+                  markerEnd: { type: MarkerType.ArrowClosed, color: '#34D399' },
+                });
+              }
+            }
+          }
+        }
+      }
+    }
 
+    // ---- Bottom Tier: Physical Cluster Members + Dqlite Raft Quorum Bus (when boundaryMode !== 'member') ----
+    if (showHostTier) {
+      const TIER_HOST_Y = BOUNDARY_Y + maxGroupH + 250;
+      const hostStartX = (canvasW - totalHostsW) / 2;
+      orderedMembers.forEach((m, i) => {
+        outNodes.push({
+          id: `host:${m.name}`,
+          type: 'hostChassis',
+          position: { x: hostStartX + i * (340 + hostGap), y: TIER_HOST_Y },
+          data: { member: m },
+        });
+        if (i > 0) {
+          outEdges.push({
+            id: `e:dqlite:${orderedMembers[i - 1].name}:${m.name}`,
+            source: `host:${orderedMembers[i - 1].name}`,
+            sourceHandle: 'r',
+            target: `host:${m.name}`,
+            targetHandle: 'l',
+            type: 'straight',
+            animated: true,
+            label: 'Dqlite 7.8 Raft Quorum',
+            style: { stroke: '#FBBF24', strokeWidth: 2.4, strokeDasharray: '6 5' },
+            labelStyle: { fill: '#FBBF24', fontSize: 11, fontFamily: 'IBM Plex Mono, monospace', fontWeight: 600 },
+            labelBgStyle: { fill: '#0B0F14', fillOpacity: 0.94 },
+          });
+        }
+      });
+    }
+
+    // ---- Tier-to-Tier Relationship Edges with Staggered Orthogonal Bus Lanes ----
     if (edgeDensity === 'trunks') {
       let topLane = 0;
       let botLane = 0;
       for (const b of boxLayouts) {
         const grpNodeId = `grp:${b.group.id}`;
 
-        for (const fid of b.group.fabrics) {
-          const fab = fabricById.get(fid);
-          const countInGroup = b.group.workloads.filter((w) => w.nics.some((n) => n.fabricId === fid)).length;
-          const color = fab?.accent || '#38BDF8';
-          const laneDelta = ((topLane % 7) - 3) * 22;
-          topLane++;
-          outEdges.push({
-            id: `e:fab:${fid}->${grpNodeId}`,
-            source: `fab:${fid}`,
-            target: grpNodeId,
-            type: 'bus',
-            data: { laneDelta, borderRadius: 18 },
-            label: showEdgeLabels ? (countInGroup > 1 ? `${fid} (${countInGroup})` : fid) : undefined,
-            style: { stroke: color, strokeWidth: countInGroup >= 4 ? 2.4 : 1.75, opacity: 0.85 },
-            labelStyle: { fill: color },
-            markerEnd: { type: MarkerType.ArrowClosed, color },
-          });
+        // Tier 1 (Fabrics) -> Boundary Frame (when Fabric tier is visible)
+        if (showFabricTier) {
+          for (const fid of b.group.fabrics) {
+            const fab = fabricById.get(fid);
+            const countInGroup = b.group.workloads.filter((w) => w.nics.some((n) => n.fabricId === fid)).length;
+            const color = fab?.accent || '#38BDF8';
+            const laneDelta = ((topLane % 7) - 3) * 22;
+            topLane++;
+            outEdges.push({
+              id: `e:fab:${fid}->${grpNodeId}`,
+              source: `fab:${fid}`,
+              target: grpNodeId,
+              targetHandle: 't',
+              type: 'bus',
+              data: { laneDelta, borderRadius: 18 },
+              label: showEdgeLabels ? (countInGroup > 1 ? `${fid} (${countInGroup})` : fid) : undefined,
+              style: { stroke: color, strokeWidth: countInGroup >= 4 ? 2.4 : 1.75, opacity: 0.85 },
+              labelStyle: { fill: color },
+              markerEnd: { type: MarkerType.ArrowClosed, color },
+            });
+          }
         }
 
-        for (const mName of b.group.members) {
-          const countOnHost = b.group.workloads.filter((w) => w.member === mName).length;
-          const isLeader = orderedMembers.find((m) => m.name === mName)?.isLeader;
-          const color = isLeader ? '#FF7A1A' : '#22D3EE';
-          const laneDelta = ((botLane % 7) - 3) * 24;
-          botLane++;
-          outEdges.push({
-            id: `e:place:${grpNodeId}->host:${mName}`,
-            source: grpNodeId,
-            target: `host:${mName}`,
-            targetHandle: 't',
-            type: 'bus',
-            data: { laneDelta, borderRadius: 18 },
-            label: showEdgeLabels ? `${countOnHost} ${countOnHost === 1 ? 'guest' : 'guests'}` : undefined,
-            style: { stroke: color, strokeWidth: 2, strokeDasharray: '5 4', opacity: 0.82 },
-            labelStyle: { fill: '#CBD8E0' },
-            markerEnd: { type: MarkerType.ArrowClosed, color },
-          });
+        // Boundary Frame -> Physical Host Placement (when Host tier is visible)
+        if (showHostTier) {
+          for (const mName of b.group.members) {
+            const countOnHost = b.group.workloads.filter((w) => w.member === mName).length;
+            const isLeader = orderedMembers.find((m) => m.name === mName)?.isLeader;
+            const color = isLeader ? '#FF7A1A' : '#22D3EE';
+            const laneDelta = ((botLane % 7) - 3) * 24;
+            botLane++;
+            outEdges.push({
+              id: `e:place:${grpNodeId}->host:${mName}`,
+              source: grpNodeId,
+              sourceHandle: 'b',
+              target: `host:${mName}`,
+              targetHandle: 't',
+              type: 'bus',
+              data: { laneDelta, borderRadius: 18 },
+              label: showEdgeLabels ? `${countOnHost} ${countOnHost === 1 ? 'guest' : 'guests'}` : undefined,
+              style: { stroke: color, strokeWidth: 2, strokeDasharray: '5 4', opacity: 0.82 },
+              labelStyle: { fill: '#CBD8E0' },
+              markerEnd: { type: MarkerType.ArrowClosed, color },
+            });
+          }
         }
       }
     } else {
+      // Detailed Per-Guest Wires
       let lane = 0;
       for (const w of allWorkloads) {
         const wid = `w:${w.key}`;
-        for (const nic of w.nics) {
-          const fab = fabricById.get(nic.fabricId);
-          const color = fab?.accent || '#38BDF8';
-          const laneDelta = ((lane++ % 9) - 4) * 16;
+        if (showFabricTier) {
+          for (const nic of w.nics) {
+            const fab = fabricById.get(nic.fabricId);
+            const color = fab?.accent || '#38BDF8';
+            const laneDelta = ((lane++ % 9) - 4) * 16;
+            outEdges.push({
+              id: `e:nic:${nic.fabricId}->${wid}:${nic.iface}`,
+              source: `fab:${nic.fabricId}`,
+              target: wid,
+              targetHandle: 't',
+              type: 'bus',
+              data: { laneDelta, borderRadius: 14 },
+              style: { stroke: color, strokeWidth: 1.35, opacity: w.isRunning ? 0.7 : 0.2 },
+              markerEnd: { type: MarkerType.ArrowClosed, color },
+            });
+          }
+        }
+        if (showHostTier) {
           outEdges.push({
-            id: `e:nic:${nic.fabricId}->${wid}:${nic.iface}`,
-            source: `fab:${nic.fabricId}`,
-            target: wid,
+            id: `e:host:${wid}->${w.member}`,
+            source: wid,
+            sourceHandle: 'b',
+            target: `host:${w.member}`,
             targetHandle: 't',
             type: 'bus',
-            data: { laneDelta, borderRadius: 14 },
-            style: { stroke: color, strokeWidth: 1.35, opacity: w.isRunning ? 0.7 : 0.2 },
-            markerEnd: { type: MarkerType.ArrowClosed, color },
+            data: { laneDelta: ((lane++ % 9) - 4) * 16, borderRadius: 14 },
+            style: { stroke: '#64748B', strokeWidth: 1.1, strokeDasharray: '3 3', opacity: w.isRunning ? 0.55 : 0.18 },
           });
         }
-        outEdges.push({
-          id: `e:host:${wid}->${w.member}`,
-          source: wid,
-          sourceHandle: 'b',
-          target: `host:${w.member}`,
-          targetHandle: 't',
-          type: 'bus',
-          data: { laneDelta: ((lane++ % 9) - 4) * 16, borderRadius: 14 },
-          style: { stroke: '#64748B', strokeWidth: 1.1, strokeDasharray: '3 3', opacity: w.isRunning ? 0.55 : 0.18 },
-        });
       }
     }
 
-    // Auto-detected Inter-Service Proxy Peer Links & Tailscale Connections
+    // ---- Auto-Detected Inter-Service Proxy Peer Links & Overlay/Tailscale Ingress ----
     for (const w of allWorkloads) {
       const srcId = `w:${w.key}`;
       const hasTs =
         w.allIPs.some((ip) => ip.startsWith('100.')) || w.proxies.some((p) => p.listen.includes('100.'));
-      if (hasTs) {
+      if (hasTs && hasTailscale) {
         outEdges.push({
           id: `e:ts:${srcId}`,
           source: 'ing:ts',
@@ -852,8 +1129,14 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
       if (w) {
         const parentGrp = outNodes.find((n) => n.id === activeId)?.parentId;
         if (parentGrp) connectedNodes.add(parentGrp);
-        connectedNodes.add(`host:${w.member}`);
-        for (const nic of w.nics) connectedNodes.add(`fab:${nic.fabricId}`);
+        if (showHostTier) connectedNodes.add(`host:${w.member}`);
+        for (const nic of w.nics) {
+          if (showFabricTier) connectedNodes.add(`fab:${nic.fabricId}`);
+          else {
+            const targetBoundary = boundaryIdByEntity.get(nic.fabricId);
+            if (targetBoundary) connectedNodes.add(targetBoundary);
+          }
+        }
       }
     } else if (activeId.startsWith('grp:')) {
       for (const n of outNodes) {
@@ -866,7 +1149,9 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
           connectedNodes.add(`w:${w.key}`);
           const parentGrp = outNodes.find((n) => n.id === `w:${w.key}`)?.parentId;
           if (parentGrp) connectedNodes.add(parentGrp);
-          for (const nic of w.nics) connectedNodes.add(`fab:${nic.fabricId}`);
+          if (showFabricTier) {
+            for (const nic of w.nics) connectedNodes.add(`fab:${nic.fabricId}`);
+          }
         }
       }
     } else if (activeId.startsWith('fab:')) {
@@ -876,7 +1161,7 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
           connectedNodes.add(`w:${w.key}`);
           const parentGrp = outNodes.find((n) => n.id === `w:${w.key}`)?.parentId;
           if (parentGrp) connectedNodes.add(parentGrp);
-          connectedNodes.add(`host:${w.member}`);
+          if (showHostTier) connectedNodes.add(`host:${w.member}`);
         }
       }
     }
@@ -923,11 +1208,20 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
     });
 
     return { nodes: styledNodes, edges: styledEdges };
-  }, [fabrics, groups, members, edgeDensity, showEdgeLabels, isolateStackId, focusedNodeId, selectedWorkloadKey]);
+  }, [boundaryMode, fabrics, groups, members, edgeDensity, showEdgeLabels, isolateGroupId, focusedNodeId, selectedWorkloadKey]);
+
+  const boundaryNoun =
+    boundaryMode === 'network'
+      ? 'network'
+      : boundaryMode === 'profile'
+        ? 'profile'
+        : boundaryMode === 'member'
+          ? 'host'
+          : 'project';
 
   return (
     <div className="relative h-[calc(100vh-14.25rem)] min-h-[640px] rounded-xl overflow-hidden border border-slate-700/60 bg-[#070A0E]">
-      {/* Canvas Floating Controls + Stack Isolation Pills */}
+      {/* Canvas Floating Controls + Boundary Isolation Pills */}
       <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono pointer-events-none">
         <div className="flex flex-wrap items-center gap-2 pointer-events-auto">
           <div className="flex items-center bg-[#0E1216]/92 backdrop-blur border border-slate-700/70 rounded-lg p-0.5 shadow-lg">
@@ -974,15 +1268,15 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
           )}
         </div>
 
-        {/* 1-Click Isolate Project / Stack Pills */}
+        {/* 1-Click Isolate Single Real Logical Boundary */}
         <div className="flex flex-wrap items-center gap-1 bg-[#0E1216]/92 backdrop-blur border border-slate-700/70 rounded-lg p-1 shadow-lg pointer-events-auto">
           <button
             onClick={() => {
-              setIsolateStackId('all');
+              setIsolateGroupId('all');
               setFocusedNodeId(null);
             }}
             className={`px-2 py-0.5 rounded text-[10.5px] transition cursor-pointer ${
-              isolateStackId === 'all'
+              isolateGroupId === 'all'
                 ? 'bg-[#FF7A1A] text-[#0B0D10] font-bold'
                 : 'text-slate-300 hover:text-white'
             }`}
@@ -993,18 +1287,18 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
             <button
               key={g.id}
               onClick={() => {
-                setIsolateStackId((prev) => (prev === g.id ? 'all' : g.id));
+                setIsolateGroupId((prev) => (prev === g.id ? 'all' : g.id));
                 setFocusedNodeId(null);
               }}
               className={`px-2 py-0.5 rounded text-[10.5px] flex items-center gap-1 transition cursor-pointer ${
-                isolateStackId === g.id
+                isolateGroupId === g.id
                   ? 'bg-[#FF7A1A] text-[#0B0D10] font-bold'
                   : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
               }`}
             >
               <span
                 className="w-2 h-2 rounded-full shrink-0"
-                style={{ backgroundColor: isolateStackId === g.id ? '#0B0D10' : g.accent }}
+                style={{ backgroundColor: isolateGroupId === g.id ? '#0B0D10' : g.accent }}
               />
               {g.title}
             </button>
@@ -1018,7 +1312,10 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
           <span className="w-4 h-0.5 bg-[#22D3EE]" /> OVN / Bridge
         </span>
         <span className="flex items-center gap-1">
-          <span className="w-4 h-0.5 bg-[#FF7A1A]" /> VLAN 20 / Leader
+          <span className="w-4 h-0.5 bg-[#FF7A1A]" /> VLAN / Leader
+        </span>
+        <span className="flex items-center gap-1">
+          <span className="w-4 h-0.5 border-t-2 border-dashed border-[#34D399]" /> Dual-NIC Bridge
         </span>
         <span className="flex items-center gap-1">
           <span className="w-4 h-0.5 bg-[#FFC45C]" /> Peer Proxy Link
@@ -1026,7 +1323,7 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
         <span className="flex items-center gap-1">
           <span className="w-4 h-0.5 border-t-2 border-dashed border-[#FBBF24]" /> Dqlite Quorum
         </span>
-        <span className="text-slate-500">· Scroll to zoom · Click any box to trace · Top-right pills isolate one stack</span>
+        <span className="text-slate-500">· Scroll to zoom · Click any box to trace · Top-right pills isolate one {boundaryNoun}</span>
       </div>
 
       <ReactFlow
@@ -1035,8 +1332,8 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
         nodeTypes={NODE_TYPES}
         edgeTypes={EDGE_TYPES}
         fitView
-        fitViewOptions={{ padding: 0.14 }}
-        minZoom={0.1}
+        fitViewOptions={{ padding: 0.12 }}
+        minZoom={0.08}
         maxZoom={1.8}
         proOptions={{ hideAttribution: true }}
         onNodeClick={(_, node) => {
@@ -1049,14 +1346,14 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
         }}
         onPaneClick={() => setFocusedNodeId(null)}
       >
-        <AutoFitOnFilter triggerKey={`${isolateStackId}:${groups.length}:${edgeDensity}`} />
+        <AutoFitOnFilter triggerKey={`${boundaryMode}:${isolateGroupId}:${groups.length}:${edgeDensity}`} />
         <Background color="rgba(148, 184, 204, 0.11)" gap={28} size={1} />
         <Controls />
         <MiniMap
           nodeColor={(n) => {
             if (n.type === 'hostChassis') return '#FF7A1A';
             if (n.type === 'fabricNode') return '#22D3EE';
-            if (n.type === 'stackFrame') return '#1E293B';
+            if (n.type === 'boundaryFrame') return '#1E293B';
             return '#38BDF8';
           }}
           maskColor="rgba(7, 10, 14, 0.78)"
