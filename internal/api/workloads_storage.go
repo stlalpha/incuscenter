@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -282,24 +283,78 @@ func (s *Server) handleInstanceSerialConsoleWS(w http.ResponseWriter, r *http.Re
 		_ = clientWS.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31mConsole connection failed: "+err.Error()+"\x1b[0m\r\n"))
 		return
 	}
-	defer ioWS.Close()
-	if ctrlWS != nil {
-		defer ctrlWS.Close()
+	var closeOnce sync.Once
+	closeAll := func() {
+		closeOnce.Do(func() {
+			_ = clientWS.Close()
+			_ = ioWS.Close()
+			if ctrlWS != nil {
+				_ = ctrlWS.Close()
+			}
+		})
 	}
+	defer closeAll()
 
 	s.authSvc.RecordAudit(r.Context(), actor, "instance.console."+consoleType, "instance", hostID+"/"+project+"/"+name, "success", map[string]any{"operation_id": opID})
+
+	var clientWriteMu, ioWriteMu, ctrlWriteMu sync.Mutex
+	_ = clientWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+	clientWS.SetPongHandler(func(string) error {
+		_ = clientWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+		return nil
+	})
+	_ = ioWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+	ioWS.SetPongHandler(func(string) error {
+		_ = ioWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+		return nil
+	})
+
+	stopPing := make(chan struct{})
+	defer close(stopPing)
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ticker.C:
+				clientWriteMu.Lock()
+				_ = clientWS.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				cErr := clientWS.WriteMessage(websocket.PingMessage, nil)
+				clientWriteMu.Unlock()
+				if cErr != nil {
+					closeAll()
+					return
+				}
+				ioWriteMu.Lock()
+				_ = ioWS.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				iErr := ioWS.WriteMessage(websocket.PingMessage, nil)
+				ioWriteMu.Unlock()
+				if iErr != nil {
+					closeAll()
+					return
+				}
+			}
+		}
+	}()
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer closeAll()
 		for {
 			mt, data, rErr := ioWS.ReadMessage()
 			if rErr != nil {
-				_ = clientWS.Close()
 				return
 			}
+			_ = ioWS.SetReadDeadline(time.Now().Add(75 * time.Second))
 			if mt == websocket.BinaryMessage || mt == websocket.TextMessage {
-				if wErr := clientWS.WriteMessage(websocket.TextMessage, data); wErr != nil {
+				clientWriteMu.Lock()
+				_ = clientWS.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				wErr := clientWS.WriteMessage(mt, data)
+				clientWriteMu.Unlock()
+				if wErr != nil {
 					return
 				}
 			}
@@ -311,6 +366,7 @@ func (s *Server) handleInstanceSerialConsoleWS(w http.ResponseWriter, r *http.Re
 		if rErr != nil {
 			break
 		}
+		_ = clientWS.SetReadDeadline(time.Now().Add(75 * time.Second))
 		if consoleType == "console" && mt == websocket.TextMessage && strings.HasPrefix(string(data), `{"type":"resize"`) && ctrlWS != nil {
 			var sz struct {
 				Cols int `json:"cols"`
@@ -324,14 +380,22 @@ func (s *Server) handleInstanceSerialConsoleWS(w http.ResponseWriter, r *http.Re
 						"height": fmt.Sprintf("%d", sz.Rows),
 					},
 				})
+				ctrlWriteMu.Lock()
+				_ = ctrlWS.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				_ = ctrlWS.WriteMessage(websocket.TextMessage, ctrlMsg)
+				ctrlWriteMu.Unlock()
 				continue
 			}
 		}
-		if wErr := ioWS.WriteMessage(websocket.BinaryMessage, data); wErr != nil {
+		ioWriteMu.Lock()
+		_ = ioWS.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		wErr := ioWS.WriteMessage(websocket.BinaryMessage, data)
+		ioWriteMu.Unlock()
+		if wErr != nil {
 			break
 		}
 	}
+	closeAll()
 	<-done
 }
 
@@ -436,19 +500,73 @@ func (s *Server) handleVGAChannelWS(w http.ResponseWriter, r *http.Request) {
 		)
 		return
 	}
-	defer incusWS.Close()
+	var closeOnce sync.Once
+	closeAll := func() {
+		closeOnce.Do(func() {
+			_ = clientWS.Close()
+			_ = incusWS.Close()
+		})
+	}
+	defer closeAll()
+
+	var clientWriteMu, incusWriteMu sync.Mutex
+	_ = clientWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+	clientWS.SetPongHandler(func(string) error {
+		_ = clientWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+		return nil
+	})
+	_ = incusWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+	incusWS.SetPongHandler(func(string) error {
+		_ = incusWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+		return nil
+	})
+
+	stopPing := make(chan struct{})
+	defer close(stopPing)
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ticker.C:
+				clientWriteMu.Lock()
+				_ = clientWS.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				cErr := clientWS.WriteMessage(websocket.PingMessage, nil)
+				clientWriteMu.Unlock()
+				if cErr != nil {
+					closeAll()
+					return
+				}
+				incusWriteMu.Lock()
+				_ = incusWS.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				iErr := incusWS.WriteMessage(websocket.PingMessage, nil)
+				incusWriteMu.Unlock()
+				if iErr != nil {
+					closeAll()
+					return
+				}
+			}
+		}
+	}()
 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer closeAll()
 		for {
 			mt, data, rErr := incusWS.ReadMessage()
 			if rErr != nil {
-				_ = clientWS.Close()
 				return
 			}
+			_ = incusWS.SetReadDeadline(time.Now().Add(75 * time.Second))
 			if mt == websocket.BinaryMessage || mt == websocket.TextMessage {
-				if wErr := clientWS.WriteMessage(mt, data); wErr != nil {
+				clientWriteMu.Lock()
+				_ = clientWS.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				wErr := clientWS.WriteMessage(mt, data)
+				clientWriteMu.Unlock()
+				if wErr != nil {
 					return
 				}
 			}
@@ -459,13 +577,18 @@ func (s *Server) handleVGAChannelWS(w http.ResponseWriter, r *http.Request) {
 		if rErr != nil {
 			break
 		}
+		_ = clientWS.SetReadDeadline(time.Now().Add(75 * time.Second))
 		if mt == websocket.BinaryMessage || mt == websocket.TextMessage {
-			if wErr := incusWS.WriteMessage(mt, data); wErr != nil {
+			incusWriteMu.Lock()
+			_ = incusWS.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			wErr := incusWS.WriteMessage(mt, data)
+			incusWriteMu.Unlock()
+			if wErr != nil {
 				break
 			}
 		}
 	}
-	_ = incusWS.Close()
+	closeAll()
 	<-done
 }
 

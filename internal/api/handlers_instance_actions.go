@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"incuscenter/internal/auth"
-	"incuscenter/internal/incus"
 	"incuscenter/internal/sysbackup"
 )
 
@@ -258,7 +257,8 @@ func (s *Server) handleEffectivePermissions(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// handleEventsStream streams live Incus lifecycle/operation events from connected hosts over SSE (OB05, AU04).
+// handleEventsStream streams live Incus lifecycle/operation events from connected hosts over SSE (OB05, AU04)
+// via a shared, auto-reconnecting eventsHub subscribed with &all-projects=true.
 func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -268,50 +268,11 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 
 	ctx := r.Context()
-	eventsCh := make(chan map[string]any, 32)
-
-	hosts, _ := s.collector.ListHosts(ctx)
-	for _, h := range hosts {
-		if !h.Enabled || h.TransportType == incus.TransportDemo {
-			continue
-		}
-		conn, _, err := s.collector.GetConnector(ctx, h.ID)
-		if err != nil {
-			continue
-		}
-		httpConn, ok := conn.(*incus.HTTPConnector)
-		if !ok {
-			continue
-		}
-		go func(hostID, hostName string, hc *incus.HTTPConnector) {
-			ws, err := hc.SubscribeEvents(ctx)
-			if err != nil {
-				return
-			}
-			defer ws.Close()
-			go func() {
-				<-ctx.Done()
-				_ = ws.Close()
-			}()
-			for {
-				_, raw, err := ws.ReadMessage()
-				if err != nil {
-					return
-				}
-				var ev map[string]any
-				if json.Unmarshal(raw, &ev) == nil {
-					ev["host_id"] = hostID
-					ev["host_name"] = hostName
-					select {
-					case eventsCh <- ev:
-					default:
-					}
-				}
-			}
-		}(h.ID, h.Name, httpConn)
-	}
+	eventsCh, unsubscribe := s.eventsHub.subscribe()
+	defer unsubscribe()
 
 	fmt.Fprintf(w, "event: connected\ndata: {\"ts\":\"%s\"}\n\n", time.Now().UTC().Format(time.RFC3339))
 	flusher.Flush()
@@ -326,9 +287,8 @@ func (s *Server) handleEventsStream(w http.ResponseWriter, r *http.Request) {
 		case <-heartbeat.C:
 			fmt.Fprintf(w, ": heartbeat %d\n\n", time.Now().Unix())
 			flusher.Flush()
-		case ev := <-eventsCh:
-			b, _ := json.Marshal(ev)
-			fmt.Fprintf(w, "event: incus\ndata: %s\n\n", string(b))
+		case raw := <-eventsCh:
+			fmt.Fprintf(w, "event: incus\ndata: %s\n\n", string(raw))
 			flusher.Flush()
 		}
 	}

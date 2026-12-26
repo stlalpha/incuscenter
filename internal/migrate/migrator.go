@@ -271,6 +271,30 @@ func (e *Engine) Preflight(ctx context.Context, req Request) (*PreflightResult, 
 	}
 
 	// 5. Storage pool & transfer method + free space check
+	// For intra-cluster moves, inspect the specific TargetMember's pool/resources rather than the queried endpoint.
+	dstPools := dstSnap.StoragePools
+	dstResources := dstSnap.Resources
+	if res.TransportPath == "cluster_native" && req.TargetMember != "" {
+		if dstSnap.MemberStoragePools != nil && len(dstSnap.MemberStoragePools[req.TargetMember]) > 0 {
+			dstPools = dstSnap.MemberStoragePools[req.TargetMember]
+		} else if conn, _, cErr := e.collector.GetConnector(ctx, req.TargetHostID); cErr == nil {
+			if hc, ok := conn.(*incus.HTTPConnector); ok {
+				if mp, pErr := hc.StoragePoolsOn(ctx, req.TargetMember); pErr == nil && len(mp) > 0 {
+					dstPools = mp
+				}
+			}
+		}
+		if dstSnap.MemberResources != nil && dstSnap.MemberResources[req.TargetMember] != nil {
+			dstResources = dstSnap.MemberResources[req.TargetMember]
+		} else if conn, _, cErr := e.collector.GetConnector(ctx, req.TargetHostID); cErr == nil {
+			if hc, ok := conn.(*incus.HTTPConnector); ok {
+				if mr, rErr := hc.ResourcesOn(ctx, req.TargetMember); rErr == nil && mr != nil {
+					dstResources = mr
+				}
+			}
+		}
+	}
+
 	srcPoolName := srcInst.ExpandedDevices["root"]["pool"]
 	var srcPoolDriver, dstPoolDriver string
 	for _, p := range srcSnap.StoragePools {
@@ -279,15 +303,15 @@ func (e *Engine) Preflight(ctx context.Context, req Request) (*PreflightResult, 
 		}
 	}
 	var dstPool *incus.StoragePool
-	for i := range dstSnap.StoragePools {
-		if dstSnap.StoragePools[i].Name == req.TargetPool {
-			dstPool = &dstSnap.StoragePools[i]
+	for i := range dstPools {
+		if dstPools[i].Name == req.TargetPool {
+			dstPool = &dstPools[i]
 			dstPoolDriver = dstPool.Driver
 			break
 		}
 	}
-	if req.TargetPool == "" && len(dstSnap.StoragePools) > 0 {
-		dstPool = &dstSnap.StoragePools[0]
+	if req.TargetPool == "" && len(dstPools) > 0 {
+		dstPool = &dstPools[0]
 		dstPoolDriver = dstPool.Driver
 	}
 	if dstPool == nil {
@@ -317,8 +341,8 @@ func (e *Engine) Preflight(ctx context.Context, req Request) (*PreflightResult, 
 	}
 
 	// 6. Target RAM headroom
-	if dstSnap.Resources != nil && dstSnap.Resources.Memory.Total > 0 && srcInst.State != nil && srcInst.State.Memory.Usage > 0 {
-		freeRAM := dstSnap.Resources.Memory.Total - dstSnap.Resources.Memory.Used
+	if dstResources != nil && dstResources.Memory.Total > 0 && srcInst.State != nil && srcInst.State.Memory.Usage > 0 {
+		freeRAM := dstResources.Memory.Total - dstResources.Memory.Used
 		if freeRAM < srcInst.State.Memory.Usage {
 			add("VM06", "warn", "Low Target RAM Headroom", fmt.Sprintf("Target host %s has %s free RAM while instance currently uses %s.", dstSnap.Host.Name, formatBytes(freeRAM), formatBytes(srcInst.State.Memory.Usage)))
 		} else {
@@ -542,6 +566,48 @@ func (e *Engine) executeIntraCluster(
 				return nil, fmt.Errorf("wait stop source: %w", err)
 			}
 		}
+	}
+
+	// When DeleteSource is false, copy the instance onto TargetMember using source.type="copy"
+	// instead of moving (which deletes the source instance).
+	if !req.DeleteSource {
+		if req.TargetName == "" || req.TargetName == req.InstanceName {
+			req.TargetName = req.InstanceName + "-copy"
+		}
+		hc, ok := conn.(*incus.HTTPConnector)
+		if !ok {
+			return nil, fmt.Errorf("intra-cluster copy requires an HTTP/mTLS/SSH Incus connector")
+		}
+		progress(35, fmt.Sprintf("Copying %s to %s on cluster member %s", req.InstanceName, req.TargetName, req.TargetMember))
+		op, err := hc.CopyInstanceIntraCluster(ctx, req.SourceProject, req.InstanceName, req.TargetMember, req.TargetName, req.TargetPool, req.InstanceOnly)
+		if err != nil {
+			return nil, fmt.Errorf("intra-cluster copy: %w", err)
+		}
+		if op != nil && op.ID != "" {
+			if _, err := conn.WaitOperation(ctx, op.ID); err != nil {
+				return nil, fmt.Errorf("intra-cluster copy failed: %w", err)
+			}
+		}
+		if wasRunning && req.StartTarget {
+			progress(85, fmt.Sprintf("Starting copy %s on cluster member %s", req.TargetName, req.TargetMember))
+			if sop, err := conn.UpdateInstanceState(ctx, req.SourceProject, req.TargetName, "start", false, 30); err != nil {
+				return nil, fmt.Errorf("start copied instance: %w", err)
+			} else if sop != nil && sop.ID != "" {
+				_, _ = conn.WaitOperation(ctx, sop.ID)
+			}
+		}
+		progress(95, "Refreshing cluster inventory")
+		e.collector.PollHost(ctx, req.SourceHostID)
+		progress(100, fmt.Sprintf("Copied %s to %s on cluster member %s", req.InstanceName, req.TargetName, req.TargetMember))
+		return &Result{
+			TransportPath: "cluster_native",
+			Mode:          req.Mode,
+			DowntimeMs:    0,
+			TargetHostID:  req.TargetHostID,
+			TargetMember:  req.TargetMember,
+			TargetName:    req.TargetName,
+			SourceDeleted: false,
+		}, nil
 	}
 
 	progress(35, fmt.Sprintf("Moving %s to cluster member %s (live=%v)", req.InstanceName, req.TargetMember, live))

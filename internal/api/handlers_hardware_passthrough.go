@@ -17,28 +17,60 @@ import (
 
 func (s *Server) handleHostHardwareDevices(w http.ResponseWriter, r *http.Request) {
 	hostID := r.PathValue("id")
+	target := strings.TrimSpace(r.URL.Query().Get("target"))
 	snap, err := s.collector.GetHostSnapshot(r.Context(), hostID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 
-	// Build PCI address -> instance ownership map so UI blocks double-assigning exclusive devices (GP01).
+	resources := snap.Resources
+	if target != "" {
+		if snap.MemberResources != nil && snap.MemberResources[target] != nil {
+			resources = snap.MemberResources[target]
+		} else if conn, _, cErr := s.collector.GetConnector(r.Context(), hostID); cErr == nil {
+			if hc, ok := conn.(*incus.HTTPConnector); ok {
+				if mr, rErr := hc.ResourcesOn(r.Context(), target); rErr == nil && mr != nil {
+					resources = mr
+				}
+			}
+		}
+	}
+
+	// Scope PCI ownership by cluster member ("<member>/<addr>") so identical PCI slot addresses
+	// across different cluster nodes do not collide; also include plain "<addr>" for the active target.
 	pciOwner := map[string]string{}
 	for _, inst := range snap.Instances {
-		for _, dev := range inst.ExpandedDevices {
-			if addr := dev["pci"]; addr != "" {
+		loc := strings.TrimSpace(inst.Location)
+		if target != "" && loc != "" && !strings.EqualFold(loc, target) {
+			continue
+		}
+		recordPCI := func(addr string) {
+			if addr == "" {
+				return
+			}
+			if loc != "" {
+				pciOwner[loc+"/"+addr] = inst.Name
+			}
+			if target != "" || loc == "" || len(snap.ClusterMembers) <= 1 {
 				pciOwner[addr] = inst.Name
 			}
+		}
+		for _, dev := range inst.ExpandedDevices {
+			if addr := dev["pci"]; addr != "" {
+				recordPCI(addr)
+			}
 			if addr := dev["address"]; addr != "" && dev["type"] == "pci" {
-				pciOwner[addr] = inst.Name
+				recordPCI(addr)
 			}
 		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"resources": snap.Resources,
-		"pci_owner": pciOwner,
+		"target":           target,
+		"resources":        resources,
+		"member_resources": snap.MemberResources,
+		"pci_owner":        pciOwner,
 	})
 }
 

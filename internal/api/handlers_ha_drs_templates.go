@@ -262,8 +262,10 @@ func (s *Server) handleCreateConsistentSnapshot(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	if op != nil && op.ID != "" {
-		_, _ = conn.WaitOperation(r.Context(), op.ID)
+	if wErr := waitAndVerifyOperation(r.Context(), conn, op); wErr != nil {
+		s.authSvc.RecordAudit(r.Context(), actor, "snapshot.consistent.create", "instance", hostID+"/"+project+"/"+name, "failed", map[string]any{"snapshot": req.SnapshotName, "error": wErr.Error()})
+		writeError(w, http.StatusBadGateway, wErr.Error())
+		return
 	}
 	s.authSvc.RecordAudit(r.Context(), actor, "snapshot.consistent.create", "instance", hostID+"/"+project+"/"+name, "success", map[string]any{"snapshot": req.SnapshotName})
 	writeJSON(w, http.StatusCreated, map[string]any{"snapshot": req.SnapshotName, "hook_log": hookLog})

@@ -289,25 +289,88 @@ func (s *Server) handleInstanceExecWS(w http.ResponseWriter, r *http.Request) {
 		_ = clientWS.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31mFailed to open console: "+err.Error()+"\x1b[0m\r\n"))
 		return
 	}
-	defer ioWS.Close()
-	if ctrlWS != nil {
-		defer ctrlWS.Close()
+	var closeOnce sync.Once
+	closeAll := func() {
+		closeOnce.Do(func() {
+			_ = clientWS.Close()
+			_ = ioWS.Close()
+			if ctrlWS != nil {
+				_ = ctrlWS.Close()
+			}
+		})
 	}
+	defer closeAll()
+
+	var clientWriteMu, ioWriteMu, ctrlWriteMu sync.Mutex
+	writeClient := func(mt int, data []byte) error {
+		clientWriteMu.Lock()
+		defer clientWriteMu.Unlock()
+		_ = clientWS.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return clientWS.WriteMessage(mt, data)
+	}
+	writeIO := func(mt int, data []byte) error {
+		ioWriteMu.Lock()
+		defer ioWriteMu.Unlock()
+		_ = ioWS.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return ioWS.WriteMessage(mt, data)
+	}
+
+	_ = clientWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+	clientWS.SetPongHandler(func(string) error {
+		_ = clientWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+		return nil
+	})
+	_ = ioWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+	ioWS.SetPongHandler(func(string) error {
+		_ = ioWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+		return nil
+	})
+
+	stopPing := make(chan struct{})
+	defer close(stopPing)
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ticker.C:
+				clientWriteMu.Lock()
+				_ = clientWS.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				cErr := clientWS.WriteMessage(websocket.PingMessage, nil)
+				clientWriteMu.Unlock()
+				if cErr != nil {
+					closeAll()
+					return
+				}
+				ioWriteMu.Lock()
+				_ = ioWS.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				iErr := ioWS.WriteMessage(websocket.PingMessage, nil)
+				ioWriteMu.Unlock()
+				if iErr != nil {
+					closeAll()
+					return
+				}
+			}
+		}
+	}()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// Incus -> Browser
+	// Incus -> Browser (preserve BinaryMessage framing to avoid RFC 6455 UTF-8 1007 drops on split multibyte runes)
 	go func() {
 		defer wg.Done()
+		defer closeAll()
 		for {
 			mt, msg, err := ioWS.ReadMessage()
 			if err != nil {
-				_ = clientWS.Close()
 				return
 			}
+			_ = ioWS.SetReadDeadline(time.Now().Add(75 * time.Second))
 			if mt == websocket.BinaryMessage || mt == websocket.TextMessage {
-				if err := clientWS.WriteMessage(websocket.TextMessage, msg); err != nil {
+				if err := writeClient(mt, msg); err != nil {
 					return
 				}
 			}
@@ -317,13 +380,14 @@ func (s *Server) handleInstanceExecWS(w http.ResponseWriter, r *http.Request) {
 	// Browser -> Incus (supports JSON resize control frames {"type":"resize","cols":120,"rows":35})
 	go func() {
 		defer wg.Done()
+		defer closeAll()
 		for {
-			_, msg, err := clientWS.ReadMessage()
+			mt, msg, err := clientWS.ReadMessage()
 			if err != nil {
-				_ = ioWS.Close()
 				return
 			}
-			if len(msg) > 0 && msg[0] == '{' {
+			_ = clientWS.SetReadDeadline(time.Now().Add(75 * time.Second))
+			if mt == websocket.TextMessage && len(msg) > 0 && msg[0] == '{' {
 				var ctrl struct {
 					Type string `json:"type"`
 					Cols int    `json:"cols"`
@@ -337,11 +401,14 @@ func (s *Server) handleInstanceExecWS(w http.ResponseWriter, r *http.Request) {
 							"height": strconv.Itoa(ctrl.Rows),
 						},
 					})
+					ctrlWriteMu.Lock()
+					_ = ctrlWS.SetWriteDeadline(time.Now().Add(5 * time.Second))
 					_ = ctrlWS.WriteMessage(websocket.TextMessage, resizePayload)
+					ctrlWriteMu.Unlock()
 					continue
 				}
 			}
-			if err := ioWS.WriteMessage(websocket.BinaryMessage, msg); err != nil {
+			if err := writeIO(websocket.BinaryMessage, msg); err != nil {
 				return
 			}
 		}
@@ -537,6 +604,21 @@ func (s *Server) handleExecuteComposePlan(w http.ResponseWriter, r *http.Request
 		opID := ""
 		if op != nil {
 			opID = op.ID
+		}
+		if task != nil && opID != "" {
+			s.tasks.SetOperationID(r.Context(), task.ID, opID)
+		}
+		if wErr := waitAndVerifyOperation(r.Context(), conn, op); wErr != nil {
+			if task != nil {
+				s.tasks.Complete(r.Context(), task.ID, opID, "failed", wErr.Error())
+			}
+			outcomes = append(outcomes, stepOutcome{Order: st.Order, Service: st.Service, Status: "failed", Error: wErr.Error()})
+			s.authSvc.RecordAudit(r.Context(), actor, "compose.execute", "compose_plan", planID, "failed", map[string]any{"failed_service": st.Service, "error": wErr.Error()})
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"error":    fmt.Sprintf("execution halted at service %s: %v", st.Service, wErr),
+				"outcomes": outcomes,
+			})
+			return
 		}
 		if task != nil {
 			s.tasks.Complete(r.Context(), task.ID, opID, "succeeded", "")

@@ -63,6 +63,7 @@ type Server struct {
 	trustedProxies []*net.IPNet
 	vgaOpsMu       sync.Mutex
 	vgaOps         map[string]vgaOpOwnership
+	eventsHub      *eventsHub
 	staticFS       fs.FS
 }
 
@@ -83,6 +84,7 @@ func NewServer(db *sql.DB, vault *crypto.Vault, authSvc *auth.Service, col *coll
 		fed:       federation.NewEngine(db, vault),
 		devOrigin: strings.TrimRight(strings.TrimSpace(devOrigin), "/"),
 		vgaOps:    make(map[string]vgaOpOwnership),
+		eventsHub: newEventsHub(col),
 		staticFS:  staticFS,
 	}
 }
@@ -1575,6 +1577,17 @@ func (s *Server) handleDeleteInstance(w http.ResponseWriter, r *http.Request) {
 	opID := ""
 	if op != nil {
 		opID = op.ID
+	}
+	if task != nil && opID != "" {
+		s.tasks.SetOperationID(r.Context(), task.ID, opID)
+	}
+	if wErr := waitAndVerifyOperation(r.Context(), conn, op); wErr != nil {
+		if task != nil {
+			s.tasks.Complete(r.Context(), task.ID, opID, "failed", wErr.Error())
+		}
+		s.authSvc.RecordAudit(r.Context(), actor, "instance.delete", "instance", hostID+"/"+project+"/"+name, "failed", map[string]any{"error": wErr.Error()})
+		writeError(w, http.StatusBadGateway, wErr.Error())
+		return
 	}
 	if task != nil {
 		s.tasks.Complete(r.Context(), task.ID, opID, "succeeded", "")
