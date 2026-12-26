@@ -23,6 +23,7 @@ import {
   Shield,
   Clock,
   CornerDownLeft,
+  Terminal,
 } from 'lucide-react';
 import type { HostSnapshot, Role } from '../types';
 import { api } from '../api';
@@ -57,7 +58,7 @@ interface CommandPaletteProps {
       | { kind: 'integrations' }
       | { kind: 'alerts' }
       | { kind: 'host'; hostId: string }
-      | { kind: 'instance'; hostId: string; project: string; name: string }
+      | { kind: 'instance'; hostId: string; project: string; name: string; tab?: 'summary' | 'monitor' | 'snapshots' | 'console' | 'files' | 'configure' }
       | { kind: 'admin'; section: 'hosts' | 'users' | 'audit' },
   ) => void;
 }
@@ -311,6 +312,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           const isRunning = inst.status.toLowerCase() === 'running';
           if (isRunning) {
             items.push(
+              {
+                id: `inst-console:${h.id}:${inst.project}:${inst.name}`,
+                label: `Open Console: ${inst.name}`,
+                subtitle: `${h.name}${inst.location ? ` (${inst.location})` : ''} / ${inst.project} · ${inst.workload_kind.toUpperCase()}`,
+                group: 'Quick Actions',
+                keywords: `console terminal shell spice vga ssh ${inst.name} ${h.name} ${inst.location || ''}`,
+                icon: <Terminal className="w-3.5 h-3.5 text-[#00D9B5]" />,
+                run: () =>
+                  onNavigate({
+                    kind: 'instance',
+                    hostId: h.id,
+                    project: inst.project,
+                    name: inst.name,
+                    tab: 'console',
+                  }),
+              },
               {
                 id: `inst-stop:${h.id}:${inst.project}:${inst.name}`,
                 label: `Stop ${inst.name}`,

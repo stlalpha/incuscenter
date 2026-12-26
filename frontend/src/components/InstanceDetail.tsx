@@ -38,6 +38,7 @@ interface InstanceDetailProps {
   allSnapshots: HostSnapshot[];
   instance: Instance;
   userRole: Role;
+  initialTab?: 'summary' | 'monitor' | 'snapshots' | 'console' | 'files' | 'configure';
   onRefresh: () => void;
   onBackToHost: () => void;
   onSelectInstance?: (inst: Instance) => void;
@@ -48,11 +49,17 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
   allSnapshots,
   instance: initialInstance,
   userRole,
+  initialTab,
   onRefresh,
   onBackToHost,
   onSelectInstance,
 }) => {
-  const [tab, setTab] = useState<'summary' | 'monitor' | 'snapshots' | 'console' | 'files' | 'configure'>('summary');
+  const [tab, setTab] = useState<'summary' | 'monitor' | 'snapshots' | 'console' | 'files' | 'configure'>(
+    initialTab || 'summary'
+  );
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab, initialInstance.name, initialInstance.project]);
   const [inst, setInst] = useState<Instance>(initialInstance);
   const [tagCategories, setTagCategories] = useState<TagCategory[]>([]);
   const [assignedTags, setAssignedTags] = useState<TagAssignment[]>([]);

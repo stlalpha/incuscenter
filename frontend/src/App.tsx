@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Server,
   Layers,
@@ -24,28 +24,34 @@ import {
   Sun,
   Shield,
   Building2,
+  PanelLeftClose,
+  PanelLeftOpen,
 } from 'lucide-react';
 import { api, formatBytes, formatRelativeTime, UNAUTHORIZED_EVENT } from './api';
 import type { AlertEvent, HostSnapshot, Instance, TaskRecord, User } from './types';
 import { AuthScreen } from './components/AuthScreen';
-import { HostDetail } from './components/HostDetail';
-import { InstanceDetail } from './components/InstanceDetail';
-import { AdminViews } from './components/AdminViews';
 import { TasksDock, type LiveIncusEvent } from './components/TasksDock';
-import { TopologyView } from './components/TopologyView';
-import { OCIAppsView } from './components/OCIAppsView';
-import { AlertsView } from './components/AlertsView';
-import { ReplicationView } from './components/ReplicationView';
-import { TagsView } from './components/TagsView';
-import { OpsCenterView } from './components/OpsCenterView';
-import { IntegrationsView } from './components/IntegrationsView';
 import { TotpSettingsModal } from './components/TotpSettingsModal';
 import { CommandPalette } from './components/CommandPalette';
-import { TenantsAdminView } from './components/TenantsAdminView';
-import { TenantSelfServicePortal } from './components/TenantSelfServicePortal';
 import { SignalMineBrand } from './components/SignalMineBrand';
 
+const HostDetail = lazy(() => import('./components/HostDetail').then((m) => ({ default: m.HostDetail })));
+const InstanceDetail = lazy(() => import('./components/InstanceDetail').then((m) => ({ default: m.InstanceDetail })));
+const AdminViews = lazy(() => import('./components/AdminViews').then((m) => ({ default: m.AdminViews })));
+const TopologyView = lazy(() => import('./components/TopologyView').then((m) => ({ default: m.TopologyView })));
+const OCIAppsView = lazy(() => import('./components/OCIAppsView').then((m) => ({ default: m.OCIAppsView })));
+const AlertsView = lazy(() => import('./components/AlertsView').then((m) => ({ default: m.AlertsView })));
+const ReplicationView = lazy(() => import('./components/ReplicationView').then((m) => ({ default: m.ReplicationView })));
+const TagsView = lazy(() => import('./components/TagsView').then((m) => ({ default: m.TagsView })));
+const OpsCenterView = lazy(() => import('./components/OpsCenterView').then((m) => ({ default: m.OpsCenterView })));
+const IntegrationsView = lazy(() => import('./components/IntegrationsView').then((m) => ({ default: m.IntegrationsView })));
+const TenantsAdminView = lazy(() => import('./components/TenantsAdminView').then((m) => ({ default: m.TenantsAdminView })));
+const TenantSelfServicePortal = lazy(() =>
+  import('./components/TenantSelfServicePortal').then((m) => ({ default: m.TenantSelfServicePortal }))
+);
+
 type SidebarView = 'hosts' | 'workloads' | 'storage' | 'networks';
+type InstanceTab = 'summary' | 'monitor' | 'snapshots' | 'console' | 'files' | 'configure';
 type MainRoute =
   | { kind: 'overview' }
   | { kind: 'topology'; hostId?: string }
@@ -56,9 +62,85 @@ type MainRoute =
   | { kind: 'integrations' }
   | { kind: 'alerts'; tab?: 'alerts' | 'notifications' }
   | { kind: 'host'; hostId: string }
-  | { kind: 'instance'; hostId: string; project: string; name: string }
+  | { kind: 'instance'; hostId: string; project: string; name: string; tab?: InstanceTab }
   | { kind: 'tenants' }
   | { kind: 'admin'; section: 'hosts' | 'users' | 'audit' };
+
+function parseHashRoute(hash: string): MainRoute {
+  const clean = hash.replace(/^#\/?/, '');
+  if (!clean || clean === 'overview') return { kind: 'overview' };
+  const [pathPart, queryPart] = clean.split('?');
+  const segs = pathPart.split('/').map((s) => decodeURIComponent(s));
+  const qs = new URLSearchParams(queryPart || '');
+  switch (segs[0]) {
+    case 'topology':
+      return { kind: 'topology', hostId: segs[1] || undefined };
+    case 'oci':
+      return { kind: 'oci' };
+    case 'replication':
+      return { kind: 'replication' };
+    case 'tags':
+      return { kind: 'tags' };
+    case 'ops':
+      return { kind: 'ops' };
+    case 'integrations':
+      return { kind: 'integrations' };
+    case 'alerts':
+      return { kind: 'alerts', tab: qs.get('tab') === 'notifications' ? 'notifications' : 'alerts' };
+    case 'tenants':
+      return { kind: 'tenants' };
+    case 'host':
+      return segs[1] ? { kind: 'host', hostId: segs[1] } : { kind: 'overview' };
+    case 'instance':
+      if (segs[1] && segs[2] && segs[3]) {
+        const t = qs.get('tab') as InstanceTab | null;
+        return { kind: 'instance', hostId: segs[1], project: segs[2], name: segs[3], tab: t || undefined };
+      }
+      return { kind: 'overview' };
+    case 'admin':
+      if (segs[1] === 'users' || segs[1] === 'audit' || segs[1] === 'hosts') {
+        return { kind: 'admin', section: segs[1] };
+      }
+      return { kind: 'admin', section: 'hosts' };
+    default:
+      return { kind: 'overview' };
+  }
+}
+
+function encodeHashRoute(r: MainRoute): string {
+  switch (r.kind) {
+    case 'overview':
+      return '#/overview';
+    case 'topology':
+      return r.hostId ? `#/topology/${encodeURIComponent(r.hostId)}` : '#/topology';
+    case 'oci':
+      return '#/oci';
+    case 'replication':
+      return '#/replication';
+    case 'tags':
+      return '#/tags';
+    case 'ops':
+      return '#/ops';
+    case 'integrations':
+      return '#/integrations';
+    case 'alerts':
+      return r.tab === 'notifications' ? '#/alerts?tab=notifications' : '#/alerts';
+    case 'tenants':
+      return '#/tenants';
+    case 'host':
+      return `#/host/${encodeURIComponent(r.hostId)}`;
+    case 'instance':
+      return `#/instance/${encodeURIComponent(r.hostId)}/${encodeURIComponent(r.project || 'default')}/${encodeURIComponent(r.name)}${r.tab ? `?tab=${encodeURIComponent(r.tab)}` : ''}`;
+    case 'admin':
+      return `#/admin/${r.section}`;
+  }
+}
+
+const ViewFallback: React.FC = () => (
+  <div className="bg-white border border-slate-200 rounded-lg p-8 text-center text-xs font-mono text-slate-500">
+    Loading view...
+  </div>
+);
 
 export function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -89,19 +171,68 @@ export function App() {
   const [alertEvents, setAlertEvents] = useState<AlertEvent[]>([]);
   const [generatedAt, setGeneratedAt] = useState<string>('');
   const [sidebarView, setSidebarView] = useState<SidebarView>('hosts');
-  const [route, setRoute] = useState<MainRoute>({ kind: 'overview' });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('incuscenter_sidebar_collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [route, setRoute] = useState<MainRoute>(() => parseHashRoute(window.location.hash));
   const [search, setSearch] = useState('');
   const [expandedHosts, setExpandedHosts] = useState<Record<string, boolean>>({});
   const [cmdOpen, setCmdOpen] = useState(false);
   const [totpOpen, setTotpOpen] = useState(false);
   const [unreadNotifs, setUnreadNotifs] = useState(0);
   const [bellOpen, setBellOpen] = useState(false);
+  const bellRef = useRef<HTMLDivElement>(null);
   const [pollError, setPollError] = useState('');
   const [sseConnected, setSseConnected] = useState(false);
   const [liveEvents, setLiveEvents] = useState<LiveIncusEvent[]>([]);
   const [recentNotifs, setRecentNotifs] = useState<
     Array<{ id: string; severity: string; title: string; message: string; is_read: boolean; created_at: string }>
   >([]);
+
+  // Persist URL hash routing so page refreshes preserve the active host/instance/view
+  useEffect(() => {
+    const nextHash = encodeHashRoute(route);
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(null, '', nextHash);
+    }
+  }, [route]);
+
+  useEffect(() => {
+    const onHashChange = () => setRoute(parseHashRoute(window.location.hash));
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('incuscenter_sidebar_collapsed', sidebarCollapsed ? '1' : '0');
+    } catch {
+      /* ignore */
+    }
+  }, [sidebarCollapsed]);
+
+  // Close notification bell dropdown on outside click or Escape key
+  useEffect(() => {
+    if (!bellOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (bellRef.current && !bellRef.current.contains(e.target as Node)) {
+        setBellOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setBellOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [bellOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -307,16 +438,18 @@ export function App() {
 
   if (user.role === 'tenant_admin' || user.role === 'tenant_user') {
     return (
-      <TenantSelfServicePortal
-        user={user}
-        darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
-        onUserUpdated={(u) => setUser(u)}
-        onLogout={async () => {
-          await api.logout();
-          setUser(null);
-        }}
-      />
+      <Suspense fallback={<ViewFallback />}>
+        <TenantSelfServicePortal
+          user={user}
+          darkMode={darkMode}
+          onToggleDarkMode={() => setDarkMode((d) => !d)}
+          onUserUpdated={(u) => setUser(u)}
+          onLogout={async () => {
+            await api.logout();
+            setUser(null);
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -335,7 +468,14 @@ export function App() {
       {/* Topbar (Signal Mine Dark-First Control Plane Chrome) */}
       <header className="relative h-12 bg-[#1B1B1B] text-white px-4 flex items-center justify-between shrink-0 border-b border-white/10">
         <div className="sm-gradient-bar absolute bottom-0 left-0 right-0 h-[2px]" />
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => setSidebarCollapsed((c) => !c)}
+            title={sidebarCollapsed ? 'Expand inventory sidebar' : 'Collapse inventory sidebar'}
+            className="p-1.5 rounded-lg hover:bg-[#343434] text-neutral-300 hover:text-white transition cursor-pointer"
+          >
+            {sidebarCollapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
+          </button>
           <button
             onClick={() => setRoute({ kind: 'overview' })}
             className="flex items-center gap-2.5 font-semibold tracking-tight text-sm hover:opacity-90 transition cursor-pointer"
@@ -367,7 +507,7 @@ export function App() {
           <span className="hidden md:inline text-neutral-400 font-mono text-[11px]">
             Inventory: {formatRelativeTime(generatedAt)}
           </span>
-          <div className="relative">
+          <div className="relative" ref={bellRef}>
             <button
               onClick={() => setBellOpen((b) => !b)}
               title="Notifications Inbox"
@@ -470,6 +610,7 @@ export function App() {
       {/* Main split workspace */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Left Inventory Sidebar with 4 vSphere Views (IN01–IN04) */}
+        {!sidebarCollapsed && (
         <aside className="w-72 bg-white border-r border-slate-200 flex flex-col shrink-0">
           {/* 4-view switcher icons */}
           <div className="grid grid-cols-4 border-b border-slate-200 bg-slate-50">
@@ -797,6 +938,7 @@ export function App() {
             </button>
           </div>
         </aside>
+        )}
 
         {/* Main Content Canvas */}
         <main className="flex-1 overflow-y-auto p-5">
@@ -915,6 +1057,7 @@ export function App() {
             </div>
           )}
 
+          <Suspense fallback={<ViewFallback />}>
           {route.kind === 'topology' && (
             <TopologyView
               snapshots={snapshots}
@@ -998,6 +1141,7 @@ export function App() {
               allSnapshots={snapshots}
               instance={activeInstance}
               userRole={user.role}
+              initialTab={route.tab}
               onRefresh={loadData}
               onBackToHost={() => setRoute({ kind: 'host', hostId: activeHostSnap.host.id })}
               onSelectInstance={(nextInst) =>
@@ -1048,6 +1192,7 @@ export function App() {
               onRefreshInventory={loadData}
             />
           )}
+          </Suspense>
         </main>
       </div>
 
