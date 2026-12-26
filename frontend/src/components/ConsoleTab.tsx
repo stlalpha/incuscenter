@@ -254,7 +254,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
         theme: {
           background: '#141414',
           foreground: '#eeeeee',
-          cursor: '#FF7705',
+          cursor: '#FF7A1A',
           selectionBackground: 'rgba(255, 119, 5, 0.30)',
         },
       });
@@ -557,7 +557,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
         <div className="bg-[#141414] text-slate-200">
           <div className="px-4 py-2 bg-[#1B1B1B] border-b border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2">
-              <span className={`w-2 h-2 rounded-full ${vgaConnected ? 'bg-[#00D9B5]' : 'bg-neutral-500'}`} />
+              <span className={`w-2 h-2 rounded-full ${vgaConnected ? 'bg-[#22D3EE]' : 'bg-slate-500'}`} />
               <span className="text-neutral-200 font-medium font-mono text-[11px]">
                 {vgaStatus || 'Click Connect VGA to open the browser SPICE graphical console'}
               </span>
@@ -568,7 +568,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
                   type="button"
                   disabled={instanceStatus !== 'Running'}
                   onClick={connectVGA}
-                  className="sm-btn-primary inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#087363] hover:bg-[#065d51] disabled:opacity-40 text-white font-semibold cursor-pointer"
+                  className="mb-btn-primary inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#087363] hover:bg-[#065d51] disabled:opacity-40 text-white font-semibold cursor-pointer"
                 >
                   <Plug className="w-3.5 h-3.5" /> Connect VGA
                 </button>
@@ -613,7 +613,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
                   <button
                     type="button"
                     onClick={disconnectVGA}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#FF3C4B] hover:bg-[#e12d3c] text-white font-semibold cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white font-semibold cursor-pointer"
                   >
                     <Unplug className="w-3.5 h-3.5" /> Disconnect
                   </button>

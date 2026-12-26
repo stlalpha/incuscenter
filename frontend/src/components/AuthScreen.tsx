@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Shield, Lock, AlertCircle, KeyRound, Copy, Check } from 'lucide-react';
 import QRCode from 'qrcode';
 import { api } from '../api';
+import mcbrosWordmark from '../assets/mcbros-wordmark.webp';
 import type { User } from '../types';
 
 interface AuthScreenProps {
@@ -141,39 +142,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       className="min-h-screen flex items-center justify-center p-4"
       style={{
         background:
-          'radial-gradient(circle at 18% 18%, rgba(255, 119, 5, 0.14), transparent 42%), radial-gradient(circle at 82% 82%, rgba(255, 0, 144, 0.12), transparent 45%), #1B1B1B',
+          'radial-gradient(circle at 18% 22%, rgba(255, 122, 26, 0.16), transparent 44%), radial-gradient(circle at 82% 78%, rgba(34, 211, 238, 0.13), transparent 46%), #0B0D10',
       }}
     >
       <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl overflow-hidden border border-slate-200">
-        <div className="relative bg-[#1B1B1B] px-6 py-6 text-white">
-          <div className="sm-gradient-bar absolute bottom-0 left-0 right-0 h-[3px]" />
-          <div className="flex items-center gap-3">
-            <div className="p-2 rounded-xl bg-white/5 border border-white/10">
-              <svg viewBox="0 0 28 28" className="w-7 h-7" aria-hidden="true">
-                <defs>
-                  <linearGradient id="sm-auth-grad" x1="0%" y1="100%" x2="100%" y2="0%">
-                    <stop offset="0%" stopColor="#FF7705" />
-                    <stop offset="50%" stopColor="#FF3C4B" />
-                    <stop offset="100%" stopColor="#FF0090" />
-                  </linearGradient>
-                </defs>
-                <path
-                  d="M18.6 7.8c-1.4-1.6-3.9-2.1-6.2-1.3-2.5.8-3.8 2.8-3.3 4.8.5 1.9 2.5 2.7 5.1 3.3 2.8.6 5.2 1.5 5.8 3.7.6 2.6-1.5 5.2-4.9 5.9-2.7.5-5.6-.3-7.1-2"
-                  fill="none"
-                  stroke="url(#sm-auth-grad)"
-                  strokeWidth="2.8"
-                  strokeLinecap="round"
-                />
-              </svg>
-            </div>
-            <div>
-              <div className="text-[11px] font-mono uppercase tracking-[0.14em] text-[#FF7705] font-medium">
-                Multi-Host Control Plane
-              </div>
-              <h1 className="text-xl font-semibold tracking-tight">IncusCenter</h1>
+        <div className="relative bg-[#0E1216] px-6 py-6 text-[#F4F7FA]">
+          <div className="mb-copper-bar absolute bottom-0 left-0 right-0 h-[3px]" />
+          <div className="flex flex-col gap-2">
+            <img
+              src={mcbrosWordmark}
+              alt="MCBROS"
+              className="h-9 w-auto self-start object-contain select-none drop-shadow-[0_2px_10px_rgba(255,122,26,0.28)]"
+            />
+            <div className="flex items-center gap-2 text-[11px] font-mono uppercase tracking-[0.14em]">
+              <span className="text-[#22D3EE] font-semibold">iCenter</span>
+              <span className="text-slate-600">·</span>
+              <span className="text-slate-400">Multi-Host Control Plane</span>
             </div>
           </div>
-          <p className="text-xs text-neutral-300 mt-3">
+          <p className="text-xs text-slate-300 mt-3">
             {totpStep === 'verify'
               ? 'Enter the 6-digit code from your authenticator app or a single-use recovery code.'
               : totpStep === 'enroll'

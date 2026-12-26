@@ -866,6 +866,8 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "font/ttf")
 	case strings.HasSuffix(clean, ".png"):
 		w.Header().Set("Content-Type", "image/png")
+	case strings.HasSuffix(clean, ".webp"):
+		w.Header().Set("Content-Type", "image/webp")
 	case strings.HasSuffix(clean, ".ico"):
 		w.Header().Set("Content-Type", "image/x-icon")
 	}

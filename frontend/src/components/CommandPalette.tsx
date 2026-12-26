@@ -318,7 +318,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 subtitle: `${h.name}${inst.location ? ` (${inst.location})` : ''} / ${inst.project} · ${inst.workload_kind.toUpperCase()}`,
                 group: 'Quick Actions',
                 keywords: `console terminal shell spice vga ssh ${inst.name} ${h.name} ${inst.location || ''}`,
-                icon: <Terminal className="w-3.5 h-3.5 text-[#00D9B5]" />,
+                icon: <Terminal className="w-3.5 h-3.5 text-[#22D3EE]" />,
                 run: () =>
                   onNavigate({
                     kind: 'instance',

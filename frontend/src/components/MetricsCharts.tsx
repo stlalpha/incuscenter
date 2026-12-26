@@ -151,9 +151,9 @@ export const MetricsCharts: React.FC<MetricsChartsProps> = ({ hostId, instanceNa
             <ResponsiveContainer width="100%" height={220}>
               <AreaChart data={chartData}>
                 <defs>
-                  <linearGradient id="smCpuGrad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#00D9B5" stopOpacity={0.34} />
-                    <stop offset="95%" stopColor="#00D9B5" stopOpacity={0.02} />
+                  <linearGradient id="mbCpuGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#22D3EE" stopOpacity={0.34} />
+                    <stop offset="95%" stopColor="#22D3EE" stopOpacity={0.02} />
                   </linearGradient>
                 </defs>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
@@ -164,8 +164,8 @@ export const MetricsCharts: React.FC<MetricsChartsProps> = ({ hostId, instanceNa
                   type="monotone"
                   dataKey="cpu"
                   name="CPU %"
-                  stroke="#00D9B5"
-                  fill="url(#smCpuGrad)"
+                  stroke="#22D3EE"
+                  fill="url(#mbCpuGrad)"
                   strokeWidth={2}
                   connectNulls={false}
                 />

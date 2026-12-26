@@ -33,7 +33,7 @@ import { AuthScreen } from './components/AuthScreen';
 import { TasksDock, type LiveIncusEvent } from './components/TasksDock';
 import { TotpSettingsModal } from './components/TotpSettingsModal';
 import { CommandPalette } from './components/CommandPalette';
-import { SignalMineBrand } from './components/SignalMineBrand';
+import { McBrosBrand } from './components/McBrosBrand';
 
 const HostDetail = lazy(() => import('./components/HostDetail').then((m) => ({ default: m.HostDetail })));
 const InstanceDetail = lazy(() => import('./components/InstanceDetail').then((m) => ({ default: m.InstanceDetail })));
@@ -465,14 +465,14 @@ export function App() {
 
   return (
     <div className="h-screen flex flex-col overflow-hidden bg-slate-100">
-      {/* Topbar (Signal Mine Dark-First Control Plane Chrome) */}
-      <header className="relative h-12 bg-[#1B1B1B] text-white px-4 flex items-center justify-between shrink-0 border-b border-white/10">
-        <div className="sm-gradient-bar absolute bottom-0 left-0 right-0 h-[2px]" />
+      {/* Topbar (McBros Forged-Steel & Copper-Bar Control Plane Chrome) */}
+      <header className="relative h-12 bg-[#0E1216] text-[#F4F7FA] px-4 flex items-center justify-between shrink-0 border-b border-slate-500/20">
+        <div className="mb-copper-bar absolute bottom-0 left-0 right-0 h-[2px]" />
         <div className="flex items-center gap-3">
           <button
             onClick={() => setSidebarCollapsed((c) => !c)}
             title={sidebarCollapsed ? 'Expand inventory sidebar' : 'Collapse inventory sidebar'}
-            className="p-1.5 rounded-lg hover:bg-[#343434] text-neutral-300 hover:text-white transition cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-[#1B2229] text-slate-300 hover:text-white transition cursor-pointer"
           >
             {sidebarCollapsed ? <PanelLeftOpen className="w-4 h-4" /> : <PanelLeftClose className="w-4 h-4" />}
           </button>
@@ -480,23 +480,23 @@ export function App() {
             onClick={() => setRoute({ kind: 'overview' })}
             className="flex items-center gap-2.5 font-semibold tracking-tight text-sm hover:opacity-90 transition cursor-pointer"
           >
-            <SignalMineBrand size={24} label="IncusCenter" />
+            <McBrosBrand height={22} subtitle="iCenter" />
           </button>
 
           <div className="relative w-64 md:w-80">
-            <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-2" />
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
             <input
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search hosts, instances, IPs, OCI..."
-              className="w-full pl-8 pr-14 py-1 text-xs bg-[#262626] border border-white/15 rounded-lg text-white placeholder-neutral-400 focus:outline-none focus:border-[#FF7705]"
+              className="w-full pl-8 pr-14 py-1 text-xs bg-[#13181D] border border-slate-500/25 rounded-lg text-[#F4F7FA] placeholder-slate-400 focus:outline-none focus:border-[#22D3EE]"
             />
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
               title="Open Command Palette (Ctrl+K)"
-              className="absolute right-1.5 top-1 px-1.5 py-0.5 text-[10px] font-mono bg-[#1B1B1B] border border-white/15 rounded text-neutral-300 hover:text-white hover:border-[#FF7705] cursor-pointer"
+              className="absolute right-1.5 top-1 px-1.5 py-0.5 text-[10px] font-mono bg-[#0B0D10] border border-slate-500/25 rounded text-slate-300 hover:text-white hover:border-[#22D3EE] cursor-pointer"
             >
               Ctrl K
             </button>
@@ -504,18 +504,18 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-3 text-xs">
-          <span className="hidden md:inline text-neutral-400 font-mono text-[11px]">
+          <span className="hidden md:inline text-slate-400 font-mono text-[11px]">
             Inventory: {formatRelativeTime(generatedAt)}
           </span>
           <div className="relative" ref={bellRef}>
             <button
               onClick={() => setBellOpen((b) => !b)}
               title="Notifications Inbox"
-              className="relative p-1.5 rounded-lg hover:bg-[#343434] text-neutral-300 hover:text-white transition cursor-pointer"
+              className="relative p-1.5 rounded-lg hover:bg-[#1B2229] text-slate-300 hover:text-white transition cursor-pointer"
             >
               <Bell className="w-3.5 h-3.5" />
               {unreadNotifs > 0 && (
-                <span className="absolute -top-0.5 -right-0.5 px-1 min-w-[14px] h-[14px] text-[9px] font-bold bg-[#FF7705] text-[#1B1B1B] rounded-full flex items-center justify-center">
+                <span className="absolute -top-0.5 -right-0.5 px-1 min-w-[14px] h-[14px] text-[9px] font-bold bg-[#FF7A1A] text-[#0B0D10] rounded-full flex items-center justify-center">
                   {unreadNotifs > 99 ? '99+' : unreadNotifs}
                 </span>
               )}
@@ -565,20 +565,20 @@ export function App() {
           <button
             onClick={() => setDarkMode((d) => !d)}
             title={darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-            className="p-1.5 rounded-lg hover:bg-[#343434] text-neutral-300 hover:text-white transition cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-[#1B2229] text-slate-300 hover:text-white transition cursor-pointer"
           >
-            {darkMode ? <Sun className="w-3.5 h-3.5 text-[#FF7705]" /> : <Moon className="w-3.5 h-3.5" />}
+            {darkMode ? <Sun className="w-3.5 h-3.5 text-[#FF7A1A]" /> : <Moon className="w-3.5 h-3.5" />}
           </button>
           <button
             onClick={loadData}
             title="Refresh inventory"
-            className="p-1.5 rounded-lg hover:bg-[#343434] text-neutral-300 hover:text-white transition cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-[#1B2229] text-slate-300 hover:text-white transition cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
-          <div className="flex items-center gap-2 pl-2 border-l border-white/15">
-            <span className="font-semibold text-[#FF7705]">{user.username}</span>
-            <span className="px-2 py-0.5 text-[10px] font-mono uppercase rounded-full bg-[#343434] text-[#eeeeee] border border-white/15">
+          <div className="flex items-center gap-2 pl-2 border-l border-slate-500/25">
+            <span className="font-semibold text-[#FF7A1A]">{user.username}</span>
+            <span className="px-2 py-0.5 text-[10px] font-mono uppercase rounded-full bg-[#1B2229] text-[#CBD8E0] border border-slate-500/25">
               {user.role}
             </span>
             <button
@@ -586,8 +586,8 @@ export function App() {
               title={user.totp_enabled ? 'Two-Factor Authentication (Enabled)' : 'Configure Two-Factor Authentication (2FA)'}
               className={`px-2 py-0.5 text-[10px] font-mono rounded-full border flex items-center gap-1 transition cursor-pointer ${
                 user.totp_enabled
-                  ? 'bg-[#00D9B5]/15 text-[#00D9B5] border-[#00D9B5]/40 hover:bg-[#00D9B5]/25'
-                  : 'bg-[#343434] text-neutral-300 border-white/15 hover:text-white hover:border-[#FF7705]'
+                  ? 'bg-[#22D3EE]/15 text-[#22D3EE] border-[#22D3EE]/40 hover:bg-[#22D3EE]/25'
+                  : 'bg-[#1B2229] text-slate-300 border-slate-500/25 hover:text-white hover:border-[#22D3EE]'
               }`}
             >
               <Shield className="w-3 h-3" />
@@ -599,7 +599,7 @@ export function App() {
                 setUser(null);
               }}
               title="Sign out"
-              className="p-1.5 rounded-lg hover:bg-[#343434] text-neutral-300 hover:text-[#FF3C4B] transition cursor-pointer"
+              className="p-1.5 rounded-lg hover:bg-[#1B2229] text-slate-300 hover:text-[#F87171] transition cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
             </button>
