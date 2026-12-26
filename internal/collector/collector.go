@@ -19,22 +19,25 @@ import (
 
 // HostSnapshot holds the most recent inventory collected for a single Incus host.
 type HostSnapshot struct {
-	Host               incus.HostRecord      `json:"host"`
-	ServerInfo         *incus.ServerInfo     `json:"server_info,omitempty"`
-	Resources          *incus.HostResources  `json:"resources,omitempty"`
-	ClusterMembers     []incus.ClusterMember `json:"cluster_members,omitempty"`
-	Projects           []incus.Project       `json:"projects"`
-	IncompleteProjects []string              `json:"incomplete_projects,omitempty"`
-	Instances          []incus.Instance      `json:"instances"`
-	StoragePools       []incus.StoragePool   `json:"storage_pools"`
-	Volumes            []incus.StorageVolume `json:"volumes"`
-	Networks           []incus.Network       `json:"networks"`
-	Profiles           []incus.Profile       `json:"profiles"`
-	CollectedAt        *time.Time            `json:"collected_at,omitempty"`
-	Error              string                `json:"error,omitempty"`
-	IsIncusOS          bool               `json:"is_incus_os,omitempty"`
-	IncusOSVersion     string             `json:"incus_os_version,omitempty"`
-	IncusOSMetrics     map[string]float64 `json:"incus_os_metrics,omitempty"`
+	Host               incus.HostRecord                `json:"host"`
+	ServerInfo         *incus.ServerInfo               `json:"server_info,omitempty"`
+	Resources          *incus.HostResources            `json:"resources,omitempty"`
+	MemberResources    map[string]*incus.HostResources `json:"member_resources,omitempty"`
+	ClusterMembers     []incus.ClusterMember           `json:"cluster_members,omitempty"`
+	Projects           []incus.Project                 `json:"projects"`
+	IncompleteProjects []string                        `json:"incomplete_projects,omitempty"`
+	Instances          []incus.Instance                `json:"instances"`
+	StoragePools       []incus.StoragePool             `json:"storage_pools"`
+	MemberStoragePools map[string][]incus.StoragePool  `json:"member_storage_pools,omitempty"`
+	Volumes            []incus.StorageVolume           `json:"volumes"`
+	Networks           []incus.Network                 `json:"networks"`
+	Profiles           []incus.Profile                 `json:"profiles"`
+	CollectedAt        *time.Time                      `json:"collected_at,omitempty"`
+	Error              string                          `json:"error,omitempty"`
+	IsIncusOS          bool                            `json:"is_incus_os,omitempty"`
+	IncusOSVersion     string                          `json:"incus_os_version,omitempty"`
+	IncusOSMetrics     map[string]float64              `json:"incus_os_metrics,omitempty"`
+	CertExpiryWarnings []string                        `json:"cert_expiry_warnings,omitempty"`
 	// MetricsFailedMembers are online members whose /1.0/metrics?target= scrape
 	// failed this poll. Their IOPS are withheld instead of treated as zero.
 	MetricsFailedMembers []string `json:"metrics_failed_members,omitempty"`
@@ -70,10 +73,15 @@ type Manager struct {
 	metricRetention time.Duration
 	demoOS          string
 
-	mu           sync.RWMutex
-	connectors   map[string]incus.Connector
-	snapshots    map[string]*HostSnapshot
-	prevCounters map[string]map[string]prevCounterRecord // hostID -> "project/name" -> prev
+	mu             sync.RWMutex
+	connectors     map[string]incus.Connector
+	snapshots      map[string]*HostSnapshot
+	prevCounters   map[string]map[string]prevCounterRecord // hostID -> "member/project/name" -> prev
+	onCertExpiry   func(ctx context.Context, hostID, hostName string, warnings []string)
+	certWarnedAt   map[string]time.Time
+
+	pollMu   sync.Mutex
+	inFlight map[string]chan struct{}
 }
 
 // NewManager initializes the collector Manager.
@@ -86,7 +94,16 @@ func NewManager(db *sql.DB, vault *crypto.Vault, pollInterval, metricRetention t
 		connectors:      make(map[string]incus.Connector),
 		snapshots:       make(map[string]*HostSnapshot),
 		prevCounters:    make(map[string]map[string]prevCounterRecord),
+		certWarnedAt:    make(map[string]time.Time),
+		inFlight:        make(map[string]chan struct{}),
 	}
+}
+
+// SetOnCertExpiry registers an optional callback invoked when a host's mTLS certificates are within 30 days of expiry.
+func (m *Manager) SetOnCertExpiry(fn func(ctx context.Context, hostID, hostName string, warnings []string)) {
+	m.mu.Lock()
+	m.onCertExpiry = fn
+	m.mu.Unlock()
 }
 
 // SetDemoOS configures the default simulated OS for demo hosts (ubuntu, debian, or incusos).
@@ -323,7 +340,24 @@ func (m *Manager) UpdateHost(ctx context.Context, id string, h incus.HostRecord,
 
 	encCreds := existing.EncryptedCredentials
 	if creds != (incus.HostCredentials{}) {
-		encCreds, err = m.encryptCreds(creds)
+		// Non-destructive merge: preserve existing secrets for any field left blank during partial host edits.
+		merged, _ := m.decryptCreds(existing.EncryptedCredentials)
+		if strings.TrimSpace(creds.SSHPrivateKeyPEM) != "" {
+			merged.SSHPrivateKeyPEM = creds.SSHPrivateKeyPEM
+		}
+		if strings.TrimSpace(creds.SSHPassphrase) != "" {
+			merged.SSHPassphrase = creds.SSHPassphrase
+		}
+		if strings.TrimSpace(creds.ClientCertPEM) != "" {
+			merged.ClientCertPEM = creds.ClientCertPEM
+		}
+		if strings.TrimSpace(creds.ClientKeyPEM) != "" {
+			merged.ClientKeyPEM = creds.ClientKeyPEM
+		}
+		if strings.TrimSpace(creds.ServerCertPEM) != "" {
+			merged.ServerCertPEM = creds.ServerCertPEM
+		}
+		encCreds, err = m.encryptCreds(merged)
 		if err != nil {
 			return nil, err
 		}
@@ -479,7 +513,27 @@ func (m *Manager) PollAll(ctx context.Context) {
 }
 
 // PollHost refreshes inventory and metrics for a single host and persists time-series samples.
+// Concurrent calls for the same hostID are coalesced via singleflight deduplication.
 func (m *Manager) PollHost(ctx context.Context, hostID string) {
+	m.pollMu.Lock()
+	if ch, running := m.inFlight[hostID]; running {
+		m.pollMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		return
+	}
+	done := make(chan struct{})
+	m.inFlight[hostID] = done
+	m.pollMu.Unlock()
+	defer func() {
+		m.pollMu.Lock()
+		delete(m.inFlight, hostID)
+		m.pollMu.Unlock()
+		close(done)
+	}()
+
 	conn, h, err := m.GetConnector(ctx, hostID)
 	if err != nil {
 		m.markHostError(ctx, hostID, err.Error())
@@ -493,8 +547,14 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 	}
 
 	prevSnap, _ := m.GetHostSnapshot(ctx, hostID)
-	resources, _ := conn.GetResources(ctx)
-	projects, _ := conn.ListProjects(ctx)
+	resources, resErr := conn.GetResources(ctx)
+	if resErr != nil && prevSnap != nil && prevSnap.Resources != nil {
+		resources = prevSnap.Resources
+	}
+	projects, projErr := conn.ListProjects(ctx)
+	if projErr != nil && prevSnap != nil && len(prevSnap.Projects) > 0 {
+		projects = prevSnap.Projects
+	}
 	var instances []incus.Instance
 	var incompleteProjects []string
 	if len(projects) > 0 {
@@ -535,23 +595,157 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 		}
 	}
 	if len(instances) == 0 && len(incompleteProjects) == 0 {
-		instances, _ = conn.ListInstances(ctx, "")
+		if fetched, iErr := conn.ListInstances(ctx, ""); iErr == nil {
+			instances = fetched
+		} else if prevSnap != nil && len(prevSnap.Instances) > 0 {
+			instances = prevSnap.Instances
+		}
 	}
-	pools, _ := conn.ListStoragePools(ctx)
-	networks, _ := conn.ListNetworks(ctx)
-	profiles, _ := conn.ListProfiles(ctx, "default")
+	pools, poolsErr := conn.ListStoragePools(ctx)
+	if poolsErr != nil && prevSnap != nil && len(prevSnap.StoragePools) > 0 {
+		pools = prevSnap.StoragePools
+	}
+	networks, netsErr := conn.ListNetworks(ctx)
+	if netsErr != nil && prevSnap != nil && len(prevSnap.Networks) > 0 {
+		networks = prevSnap.Networks
+	}
+	profiles, profsErr := conn.ListProfiles(ctx, "default")
+	if profsErr != nil && prevSnap != nil && len(prevSnap.Profiles) > 0 {
+		profiles = prevSnap.Profiles
+	}
 	var clusterMembers []incus.ClusterMember
 	if info.Environment.ServerClustered {
-		if members, err := conn.ListClusterMembers(ctx); err == nil {
+		if members, cErr := conn.ListClusterMembers(ctx); cErr == nil {
 			clusterMembers = members
+		} else if prevSnap != nil && len(prevSnap.ClusterMembers) > 0 {
+			clusterMembers = prevSnap.ClusterMembers
+		}
+	}
+
+	// On clustered Incus hosts, poll ResourcesOn & StoragePoolsOn per online member concurrently
+	// so every node's hardware & local ZFS pool capacity is visible and accurately aggregated.
+	var memberResources map[string]*incus.HostResources
+	var memberPools map[string][]incus.StoragePool
+	if len(clusterMembers) > 0 {
+		type resTargeter interface {
+			ResourcesOn(context.Context, string) (*incus.HostResources, error)
+		}
+		type poolTargeter interface {
+			StoragePoolsOn(context.Context, string) ([]incus.StoragePool, error)
+		}
+		rt, hasRT := conn.(resTargeter)
+		pt, hasPT := conn.(poolTargeter)
+		if hasRT || hasPT {
+			memberResources = make(map[string]*incus.HostResources, len(clusterMembers))
+			memberPools = make(map[string][]incus.StoragePool, len(clusterMembers))
+			var mmMu sync.Mutex
+			var mmWG sync.WaitGroup
+			for _, cm := range clusterMembers {
+				if !strings.EqualFold(cm.Status, "Online") || strings.TrimSpace(cm.ServerName) == "" {
+					continue
+				}
+				mmWG.Add(1)
+				go func(member string) {
+					defer mmWG.Done()
+					if hasRT {
+						if r, rErr := rt.ResourcesOn(ctx, member); rErr == nil && r != nil {
+							mmMu.Lock()
+							memberResources[member] = r
+							mmMu.Unlock()
+						} else if prevSnap != nil && prevSnap.MemberResources != nil && prevSnap.MemberResources[member] != nil {
+							mmMu.Lock()
+							memberResources[member] = prevSnap.MemberResources[member]
+							mmMu.Unlock()
+						}
+					}
+					if hasPT {
+						if mp, pErr := pt.StoragePoolsOn(ctx, member); pErr == nil && len(mp) > 0 {
+							mmMu.Lock()
+							memberPools[member] = mp
+							mmMu.Unlock()
+						} else if prevSnap != nil && prevSnap.MemberStoragePools != nil && len(prevSnap.MemberStoragePools[member]) > 0 {
+							mmMu.Lock()
+							memberPools[member] = prevSnap.MemberStoragePools[member]
+							mmMu.Unlock()
+						}
+					}
+				}(cm.ServerName)
+			}
+			mmWG.Wait()
+
+			// Aggregate cluster-wide CPU/Memory totals across all polled members.
+			if len(memberResources) > 0 {
+				agg := &incus.HostResources{}
+				if resources != nil {
+					*agg = *resources
+				}
+				var totalCPU int
+				var totalMem, usedMem int64
+				for _, mr := range memberResources {
+					totalCPU += mr.CPU.Total
+					totalMem += mr.Memory.Total
+					usedMem += mr.Memory.Used
+				}
+				if totalCPU > 0 {
+					agg.CPU.Total = totalCPU
+				}
+				if totalMem > 0 {
+					agg.Memory.Total = totalMem
+					agg.Memory.Used = usedMem
+				}
+				resources = agg
+			}
+
+			// Aggregate per-member pool capacity for local pools (zfs, btrfs, dir, lvm) so
+			// cluster-wide capacity reflects all 3 nodes rather than only the queried endpoint.
+			if len(memberPools) > 0 && len(pools) > 0 {
+				isSharedDriver := func(driver string) bool {
+					switch strings.ToLower(driver) {
+					case "ceph", "cephfs", "cephobject", "truenas", "linstor", "powerflex", "pure", "alletra":
+						return true
+					default:
+						return false
+					}
+				}
+				for i := range pools {
+					if isSharedDriver(pools[i].Driver) {
+						continue
+					}
+					var sumUsed, sumTotal int64
+					counted := 0
+					for _, mpList := range memberPools {
+						for _, mp := range mpList {
+							if mp.Name == pools[i].Name && mp.SpaceTotal != nil && *mp.SpaceTotal > 0 {
+								sumTotal += *mp.SpaceTotal
+								if mp.SpaceUsed != nil {
+									sumUsed += *mp.SpaceUsed
+								}
+								counted++
+								break
+							}
+						}
+					}
+					if counted > 0 {
+						u, t := sumUsed, sumTotal
+						pools[i].SpaceUsed = &u
+						pools[i].SpaceTotal = &t
+					}
+				}
+			}
 		}
 	}
 
 	var allVolumes []incus.StorageVolume
+	volErrs := 0
 	for _, pool := range pools {
-		if vols, err := conn.ListStorageVolumes(ctx, pool.Name); err == nil {
+		if vols, vErr := conn.ListStorageVolumes(ctx, pool.Name); vErr == nil {
 			allVolumes = append(allVolumes, vols...)
+		} else {
+			volErrs++
 		}
+	}
+	if len(allVolumes) == 0 && volErrs > 0 && prevSnap != nil && len(prevSnap.Volumes) > 0 {
+		allVolumes = prevSnap.Volumes
 	}
 
 	// Fallback: backfill container/VM volume usage/quota from instance root disk state when available.
@@ -594,12 +788,32 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 	}
 
 	now := time.Now().UTC()
+	var certWarnings []string
+	if hc, ok := conn.(*incus.HTTPConnector); ok {
+		certWarnings = hc.CertExpiryWarnings(now)
+		if len(certWarnings) > 0 {
+			m.mu.Lock()
+			cb := m.onCertExpiry
+			lastWarn := m.certWarnedAt[hostID]
+			shouldNotify := cb != nil && now.Sub(lastWarn) >= 12*time.Hour
+			if shouldNotify {
+				m.certWarnedAt[hostID] = now
+			}
+			m.mu.Unlock()
+			if shouldNotify {
+				go cb(context.Background(), hostID, h.Name, certWarnings)
+			}
+		}
+	}
+
 	extBytes, _ := json.Marshal(info.APIExtensions)
-	_, _ = m.db.ExecContext(ctx, `
+	if _, uErr := m.db.ExecContext(ctx, `
 		UPDATE hosts
 		SET status = 'online', incus_version = ?, api_extensions_json = ?, last_seen_at = ?, last_error = ''
 		WHERE id = ?
-	`, info.Environment.ServerVersion, string(extBytes), now, hostID)
+	`, info.Environment.ServerVersion, string(extBytes), now, hostID); uErr != nil {
+		log.Printf("collector: update host %s status failed: %v", hostID, uErr)
+	}
 
 	h.Status = "online"
 	h.IncusVersion = info.Environment.ServerVersion
@@ -620,6 +834,7 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 		Host:               *h,
 		ServerInfo:         info,
 		Resources:          resources,
+		MemberResources:    memberResources,
 		ClusterMembers:     clusterMembers,
 		Projects:           projects,
 		IncompleteProjects: incompleteProjects,
@@ -627,9 +842,11 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 		IncusOSVersion:     incusOSVer,
 		Instances:          instances,
 		StoragePools:       pools,
+		MemberStoragePools: memberPools,
 		Volumes:            allVolumes,
 		Networks:           networks,
 		Profiles:           profiles,
+		CertExpiryWarnings: certWarnings,
 		CollectedAt:        &now,
 	}
 
@@ -638,33 +855,43 @@ func (m *Manager) PollHost(ctx context.Context, hostID string) {
 	m.mu.Unlock()
 
 	// Collect and store Prometheus metrics into SQLite.
-	// On clustered Incus hosts, /1.0/metrics only emits metrics for the queried member unless ?target=<member> is passed.
-	// Each member is parsed on its own. A workload that appears on two members during a live
-	// move keeps the counters of the member that inventory says owns it; the copies are not added.
+	// On clustered Incus hosts, scrape /1.0/metrics?target=<member> concurrently across online members.
 	var scrapes []metricScrape
 	var failedMembers []string
 	if len(clusterMembers) > 0 {
 		if targeter, ok := conn.(interface {
 			GetMetricsRawForTarget(context.Context, string) (string, error)
 		}); ok {
-			attempted := false
+			var onlineMembers []string
 			for _, cm := range clusterMembers {
-				if !strings.EqualFold(cm.Status, "Online") || strings.TrimSpace(cm.ServerName) == "" {
-					continue
+				if strings.EqualFold(cm.Status, "Online") && strings.TrimSpace(cm.ServerName) != "" {
+					onlineMembers = append(onlineMembers, cm.ServerName)
 				}
-				attempted = true
-				part, mErr := targeter.GetMetricsRawForTarget(ctx, cm.ServerName)
-				if mErr != nil {
-					failedMembers = append(failedMembers, cm.ServerName)
-					log.Printf("collector: metrics for host %s member %s: %v", hostID, cm.ServerName, mErr)
-					continue
-				}
-				if part == "" {
-					continue
-				}
-				scrapes = append(scrapes, metricScrape{member: cm.ServerName, raw: part})
 			}
-			if attempted {
+			if len(onlineMembers) > 0 {
+				var scMu sync.Mutex
+				var scWG sync.WaitGroup
+				for _, member := range onlineMembers {
+					scWG.Add(1)
+					go func(mem string) {
+						defer scWG.Done()
+						part, mErr := targeter.GetMetricsRawForTarget(ctx, mem)
+						if mErr != nil {
+							log.Printf("collector: metrics for host %s member %s: %v", hostID, mem, mErr)
+							scMu.Lock()
+							failedMembers = append(failedMembers, mem)
+							scMu.Unlock()
+							return
+						}
+						if part == "" {
+							return
+						}
+						scMu.Lock()
+						scrapes = append(scrapes, metricScrape{member: mem, raw: part})
+						scMu.Unlock()
+					}(member)
+				}
+				scWG.Wait()
 				m.mu.Lock()
 				snap.MetricsFailedMembers = failedMembers
 				m.mu.Unlock()
@@ -820,6 +1047,17 @@ func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Tim
 		instLookup[proj+"/"+inst.Name] = inst
 	}
 
+	type instMetricRow struct {
+		project, name, kind string
+		cpuPct              *float64
+		memUsed, memLimit   *int64
+		readIOPS, writeIOPS *float64
+		readBPS, writeBPS   *float64
+		netRx, netTx        *float64
+		rootUsed            *int64
+	}
+	pendingRows := make([]instMetricRow, 0, len(instLookup))
+
 	m.mu.Lock()
 	prevMap := m.prevCounters[hostID]
 	if prevMap == nil {
@@ -919,13 +1157,21 @@ func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Tim
 				rootUsed = &u
 			}
 		}
-		_, _ = m.db.ExecContext(ctx, `
-			INSERT INTO metric_samples_instance
-				(host_id, project, instance_name, workload_kind, ts, cpu_pct, mem_used_bytes, mem_limit_bytes,
-				 disk_read_iops, disk_write_iops, disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps, root_used_bytes)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, hostID, cur.Project, cur.Name, string(kind), ts, cpuPct, memUsed, memLimit,
-			readIOPS, writeIOPS, readBPS, writeBPS, netRx, netTx, rootUsed)
+		pendingRows = append(pendingRows, instMetricRow{
+			project:   cur.Project,
+			name:      cur.Name,
+			kind:      string(kind),
+			cpuPct:    cpuPct,
+			memUsed:   memUsed,
+			memLimit:  memLimit,
+			readIOPS:  readIOPS,
+			writeIOPS: writeIOPS,
+			readBPS:   readBPS,
+			writeBPS:  writeBPS,
+			netRx:     netRx,
+			netTx:     netTx,
+			rootUsed:  rootUsed,
+		})
 	}
 
 	if len(instLookup) == 0 {
@@ -959,9 +1205,10 @@ func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Tim
 			prevMap[sc.member+"/"+key] = prevCounterRecord{ts: now, snap: cur}
 		}
 	}
+	// Release Manager.mu BEFORE any SQLite I/O so /api/v1/inventory never stalls on disk writes.
 	m.mu.Unlock()
 
-	// Persist host aggregate sample.
+	// Persist host & instance samples in a single SQLite transaction.
 	var hostCPUPct *float64
 	if hasCPU && res != nil && res.CPU.Total > 0 {
 		pct := math.Min(100.0, (hostCPUSecDelta/(m.pollInterval.Seconds()*float64(res.CPU.Total)))*100.0)
@@ -994,13 +1241,51 @@ func (m *Manager) ingestMetrics(ctx context.Context, hostID string, now time.Tim
 		nRx, nTx = &hostNetRx, &hostNetTx
 	}
 
-	_, _ = m.db.ExecContext(ctx, `
+	tx, err := m.db.BeginTx(ctx, nil)
+	if err != nil {
+		log.Printf("collector: begin metrics tx for host %s: %v", hostID, err)
+		return
+	}
+	if len(pendingRows) > 0 {
+		stmt, sErr := tx.PrepareContext(ctx, `
+			INSERT INTO metric_samples_instance
+				(host_id, project, instance_name, workload_kind, ts, cpu_pct, mem_used_bytes, mem_limit_bytes,
+				 disk_read_iops, disk_write_iops, disk_read_bps, disk_write_bps, net_rx_bps, net_tx_bps, root_used_bytes)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`)
+		if sErr != nil {
+			_ = tx.Rollback()
+			log.Printf("collector: prepare instance metrics stmt for host %s: %v", hostID, sErr)
+			return
+		}
+		for _, row := range pendingRows {
+			if _, eErr := stmt.ExecContext(ctx, hostID, row.project, row.name, row.kind, ts,
+				row.cpuPct, row.memUsed, row.memLimit,
+				row.readIOPS, row.writeIOPS, row.readBPS, row.writeBPS,
+				row.netRx, row.netTx, row.rootUsed); eErr != nil {
+				_ = stmt.Close()
+				_ = tx.Rollback()
+				log.Printf("collector: insert instance metric %s/%s for host %s: %v", row.project, row.name, hostID, eErr)
+				return
+			}
+		}
+		_ = stmt.Close()
+	}
+
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO metric_samples_host
 			(host_id, ts, cpu_pct, mem_used_bytes, mem_total_bytes,
 			 disk_read_iops, disk_write_iops, disk_read_bps, disk_write_bps,
 			 net_rx_bps, net_tx_bps, storage_used_bytes, storage_total_bytes)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, hostID, ts, hostCPUPct, memUsed, memTotal, rIOPS, wIOPS, rBPS, wBPS, nRx, nTx, storageUsed, storageTotal)
+	`, hostID, ts, hostCPUPct, memUsed, memTotal, rIOPS, wIOPS, rBPS, wBPS, nRx, nTx, storageUsed, storageTotal); err != nil {
+		_ = tx.Rollback()
+		log.Printf("collector: insert host metric for host %s: %v", hostID, err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("collector: commit metrics tx for host %s: %v", hostID, err)
+	}
 }
 
 func rate(cur, prev, dt float64) *float64 {
@@ -1074,8 +1359,30 @@ func (m *Manager) QueryInstanceMetrics(ctx context.Context, hostID, project, nam
 
 func (m *Manager) cleanupOldMetrics(ctx context.Context) {
 	cutoff := time.Now().UTC().Add(-m.metricRetention).Unix()
-	_, _ = m.db.ExecContext(ctx, `DELETE FROM metric_samples_host WHERE ts < ?`, cutoff)
-	_, _ = m.db.ExecContext(ctx, `DELETE FROM metric_samples_instance WHERE ts < ?`, cutoff)
+	chunkDelete := func(table string) {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			res, err := m.db.ExecContext(ctx,
+				fmt.Sprintf(`DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s WHERE ts < ? LIMIT 5000)`, table, table),
+				cutoff,
+			)
+			if err != nil {
+				// Fallback for PostgreSQL (which has no rowid)
+				if _, pErr := m.db.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE ts < ?`, table), cutoff); pErr != nil {
+					log.Printf("collector: cleanup %s failed: %v", table, pErr)
+				}
+				return
+			}
+			n, _ := res.RowsAffected()
+			if n < 5000 {
+				return
+			}
+		}
+	}
+	chunkDelete("metric_samples_host")
+	chunkDelete("metric_samples_instance")
 }
 
 // seedDemoHistory backfills 60 minutes of realistic samples for demo hosts so charts render immediately.

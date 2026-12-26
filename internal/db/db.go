@@ -12,12 +12,14 @@ import (
 
 // Open initializes a SQLite database with WAL mode, foreign keys, and schema migrations.
 func Open(path string) (*sql.DB, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)", path)
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_txlock=immediate", path)
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	// SQLite handles concurrent readers best with a single writer or bounded pool.
+	// Keep a bounded pool (4) with WAL + _txlock=immediate + 10s busy_timeout so
+	// concurrent readers and nested rows cursors never deadlock while transactions
+	// serialize cleanly without SQLITE_BUSY errors.
 	conn.SetMaxOpenConns(4)
 	conn.SetMaxIdleConns(4)
 	conn.SetConnMaxLifetime(30 * time.Minute)

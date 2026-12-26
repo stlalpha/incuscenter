@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -144,6 +145,18 @@ func main() {
 	apiSrv.SetHACoordinator(haCoord)
 
 	notifEng := apiSrv.NotifEngine()
+
+	col.SetOnCertExpiry(func(cbCtx context.Context, hostID, hostName string, warnings []string) {
+		_ = notifEng.Notify(cbCtx, notifications.EventInput{
+			Category:     "host_health",
+			Severity:     "warning",
+			Title:        "mTLS Certificate Expiring Soon: " + hostName,
+			Message:      strings.Join(warnings, "; "),
+			HostID:       hostID,
+			ResourceType: "host",
+			ResourceName: hostName,
+		})
+	})
 
 	alertEval.SetOnAlert(func(cbCtx context.Context, ev alerts.Event) {
 		cat := "alerts"
