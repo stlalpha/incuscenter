@@ -9,12 +9,14 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,8 +27,10 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"incuscenter/internal/crypto"
+	"incuscenter/internal/outbound"
 )
 
 // Config holds the user-configurable automated self-backup policy.
@@ -39,6 +43,7 @@ type Config struct {
 	SFTPHost        string     `json:"sftp_host"`
 	SFTPUser        string     `json:"sftp_user"`
 	SFTPPath        string     `json:"sftp_path"`
+	SFTPHostKey     string     `json:"sftp_host_key"`
 	S3Endpoint      string     `json:"s3_endpoint"`
 	S3Region        string     `json:"s3_region"`
 	S3Bucket        string     `json:"s3_bucket"`
@@ -112,13 +117,13 @@ func (m *Manager) GetConfig(ctx context.Context) (*Config, error) {
 	var lastRun sql.NullTime
 	err := m.db.QueryRowContext(ctx, `
 		SELECT enabled, destination_type, interval_hours, keep_last, local_path,
-		       sftp_host, sftp_user, sftp_path, s3_endpoint, s3_region, s3_bucket,
+		       sftp_host, sftp_user, sftp_path, COALESCE(sftp_host_key, ''), s3_endpoint, s3_region, s3_bucket,
 		       s3_prefix, s3_access_key, encrypted_secret,
 		       last_run_at, last_status, last_file, last_size_bytes, last_error
 		FROM system_backup_config WHERE id = 1
 	`).Scan(
 		&enabled, &cfg.DestinationType, &cfg.IntervalHours, &cfg.KeepLast, &cfg.LocalPath,
-		&cfg.SFTPHost, &cfg.SFTPUser, &cfg.SFTPPath, &cfg.S3Endpoint, &cfg.S3Region, &cfg.S3Bucket,
+		&cfg.SFTPHost, &cfg.SFTPUser, &cfg.SFTPPath, &cfg.SFTPHostKey, &cfg.S3Endpoint, &cfg.S3Region, &cfg.S3Bucket,
 		&cfg.S3Prefix, &cfg.S3AccessKey, &cfg.encryptedSecret,
 		&lastRun, &cfg.LastStatus, &cfg.LastFile, &cfg.LastSizeBytes, &cfg.LastError,
 	)
@@ -166,9 +171,9 @@ func (m *Manager) SaveConfig(ctx context.Context, cfg Config, newSecret string) 
 	_, err = m.db.ExecContext(ctx, `
 		INSERT INTO system_backup_config (
 			id, enabled, destination_type, interval_hours, keep_last, local_path,
-			sftp_host, sftp_user, sftp_path, s3_endpoint, s3_region, s3_bucket,
+			sftp_host, sftp_user, sftp_path, sftp_host_key, s3_endpoint, s3_region, s3_bucket,
 			s3_prefix, s3_access_key, encrypted_secret, updated_at
-		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(id) DO UPDATE SET
 			enabled = excluded.enabled,
 			destination_type = excluded.destination_type,
@@ -178,6 +183,7 @@ func (m *Manager) SaveConfig(ctx context.Context, cfg Config, newSecret string) 
 			sftp_host = excluded.sftp_host,
 			sftp_user = excluded.sftp_user,
 			sftp_path = excluded.sftp_path,
+			sftp_host_key = excluded.sftp_host_key,
 			s3_endpoint = excluded.s3_endpoint,
 			s3_region = excluded.s3_region,
 			s3_bucket = excluded.s3_bucket,
@@ -187,6 +193,7 @@ func (m *Manager) SaveConfig(ctx context.Context, cfg Config, newSecret string) 
 			updated_at = CURRENT_TIMESTAMP
 	`, enabledInt, cfg.DestinationType, cfg.IntervalHours, cfg.KeepLast, strings.TrimSpace(cfg.LocalPath),
 		strings.TrimSpace(cfg.SFTPHost), strings.TrimSpace(cfg.SFTPUser), strings.TrimSpace(cfg.SFTPPath),
+		strings.TrimSpace(cfg.SFTPHostKey),
 		strings.TrimRight(strings.TrimSpace(cfg.S3Endpoint), "/"), strings.TrimSpace(cfg.S3Region),
 		strings.TrimSpace(cfg.S3Bucket), strings.TrimSpace(cfg.S3Prefix), strings.TrimSpace(cfg.S3AccessKey), encSec)
 	if err != nil {
@@ -211,13 +218,19 @@ func (m *Manager) CreateCompressedSnapshot(ctx context.Context) ([]byte, string,
 		return nil, "", fmt.Errorf("sqlite vacuum into: %w", err)
 	}
 
-	raw, err := os.ReadFile(snapPath)
+	f, err := os.Open(snapPath)
 	if err != nil {
 		return nil, "", err
 	}
+	defer f.Close()
+
 	var buf bytes.Buffer
-	gz, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
-	if _, err := gz.Write(raw); err != nil {
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err := io.Copy(gz, f); err != nil {
+		_ = gz.Close()
 		return nil, "", err
 	}
 	if err := gz.Close(); err != nil {
@@ -246,17 +259,21 @@ func (m *Manager) RunScheduledBackup(ctx context.Context) (string, int64, error)
 	if err != nil {
 		return "", 0, err
 	}
+	var secret string
+	if cfg.encryptedSecret != "" {
+		plain, dErr := m.vault.Decrypt(cfg.encryptedSecret)
+		if dErr != nil {
+			decErr := fmt.Errorf("decrypt backup secret (verify INCUSCENTER_MASTER_KEY): %w", dErr)
+			m.recordStatus("failed", "", 0, decErr.Error())
+			return "", 0, decErr
+		}
+		secret = string(plain)
+	}
+
 	data, filename, err := m.CreateCompressedSnapshot(ctx)
 	if err != nil {
 		m.recordStatus("failed", "", 0, err.Error())
 		return "", 0, err
-	}
-
-	var secret string
-	if cfg.encryptedSecret != "" {
-		if plain, dErr := m.vault.Decrypt(cfg.encryptedSecret); dErr == nil {
-			secret = string(plain)
-		}
 	}
 
 	var targetDesc string
@@ -264,7 +281,7 @@ func (m *Manager) RunScheduledBackup(ctx context.Context) (string, int64, error)
 	case "local":
 		targetDesc, err = deliverLocal(cfg.LocalPath, filename, data, cfg.KeepLast)
 	case "sftp":
-		targetDesc, err = deliverSSH(ctx, cfg.SFTPHost, cfg.SFTPUser, cfg.SFTPPath, filename, data, secret, cfg.KeepLast)
+		targetDesc, err = deliverSSH(ctx, cfg.SFTPHost, cfg.SFTPUser, cfg.SFTPPath, cfg.SFTPHostKey, filename, data, secret, cfg.KeepLast)
 	case "s3":
 		targetDesc, err = deliverS3(ctx, cfg.S3Endpoint, cfg.S3Region, cfg.S3Bucket, cfg.S3Prefix, filename, data, cfg.S3AccessKey, secret)
 	default:
@@ -323,7 +340,75 @@ func deliverLocal(dir, filename string, data []byte, keepLast int) (string, erro
 	return full, nil
 }
 
-func deliverSSH(ctx context.Context, host, user, remoteDir, filename string, data []byte, secret string, keepLast int) (string, error) {
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
+
+func validateRemoteBackupPath(p string) error {
+	if p == "" {
+		return errors.New("remote backup path is empty")
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("remote backup path contains control character")
+		}
+	}
+	return nil
+}
+
+func buildSSHCommand(remoteDir, filename string, keepLast int) (string, string, error) {
+	if err := validateRemoteBackupPath(remoteDir); err != nil {
+		return "", "", err
+	}
+	if err := validateRemoteBackupPath(filename); err != nil {
+		return "", "", err
+	}
+	if strings.Contains(filename, "/") || strings.Contains(filename, "..") {
+		return "", "", fmt.Errorf("invalid backup filename %q", filename)
+	}
+	cleanDir := strings.TrimRight(remoteDir, "/")
+	if cleanDir == "" {
+		cleanDir = "/"
+	}
+	remoteFull := cleanDir + "/" + filename
+	qDir := shellQuote(cleanDir)
+	qFull := shellQuote(remoteFull)
+	cmd := fmt.Sprintf("mkdir -p -- %s && cat > %s && chmod 600 -- %s", qDir, qFull, qFull)
+	if keepLast > 0 {
+		cmd += fmt.Sprintf(" && ls -1t -- %s/incuscenter-backup-*.db.gz 2>/dev/null | tail -n +%d | xargs -r rm -f --", qDir, keepLast+1)
+	}
+	return cmd, remoteFull, nil
+}
+
+func buildSSHHostKeyCallback(pinned string) (ssh.HostKeyCallback, error) {
+	pinned = strings.TrimSpace(pinned)
+	if pinned != "" {
+		if strings.HasPrefix(pinned, "SHA256:") {
+			return func(_ string, _ net.Addr, key ssh.PublicKey) error {
+				actual := ssh.FingerprintSHA256(key)
+				if subtle.ConstantTimeCompare([]byte(actual), []byte(pinned)) != 1 {
+					return fmt.Errorf("ssh host key mismatch: got %s, expected %s", actual, pinned)
+				}
+				return nil
+			}, nil
+		}
+		pubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(pinned))
+		if err != nil {
+			return nil, fmt.Errorf("invalid sftp_host_key (expected SHA256:<fingerprint> or OpenSSH public key): %w", err)
+		}
+		return ssh.FixedHostKey(pubKey), nil
+	}
+	if khPath := strings.TrimSpace(os.Getenv("INCUSCENTER_SSH_KNOWN_HOSTS")); khPath != "" {
+		cb, err := knownhosts.New(khPath)
+		if err != nil {
+			return nil, fmt.Errorf("load known_hosts %q: %w", khPath, err)
+		}
+		return cb, nil
+	}
+	return nil, errors.New("sftp_host_key (SHA256 fingerprint or OpenSSH public key) or INCUSCENTER_SSH_KNOWN_HOSTS is required for remote SSH backups")
+}
+
+func deliverSSH(ctx context.Context, host, user, remoteDir, hostKeyPin, filename string, data []byte, secret string, keepLast int) (string, error) {
 	if host == "" {
 		return "", errors.New("sftp_host is required")
 	}
@@ -335,6 +420,16 @@ func deliverSSH(ctx context.Context, host, user, remoteDir, filename string, dat
 	}
 	if remoteDir == "" {
 		remoteDir = "/var/backups/incuscenter"
+	}
+
+	hostKeyCallback, err := buildSSHHostKeyCallback(hostKeyPin)
+	if err != nil {
+		return "", err
+	}
+
+	cmd, remoteFull, err := buildSSHCommand(remoteDir, filename, keepLast)
+	if err != nil {
+		return "", err
 	}
 
 	var authMethods []ssh.AuthMethod
@@ -364,7 +459,7 @@ func deliverSSH(ctx context.Context, host, user, remoteDir, filename string, dat
 	cfg := &ssh.ClientConfig{
 		User:            user,
 		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // Explicit remote backup target configured by admin
+		HostKeyCallback: hostKeyCallback,
 		Timeout:         15 * time.Second,
 	}
 	client, err := ssh.Dial("tcp", host, cfg)
@@ -379,12 +474,6 @@ func deliverSSH(ctx context.Context, host, user, remoteDir, filename string, dat
 	}
 	defer sess.Close()
 
-	remoteFull := strings.TrimRight(remoteDir, "/") + "/" + filename
-	// Safely stream bytes over stdin into the remote file and prune old backups.
-	cmd := fmt.Sprintf("mkdir -p %q && cat > %q && chmod 600 %q", remoteDir, remoteFull, remoteFull)
-	if keepLast > 0 {
-		cmd += fmt.Sprintf(" && ls -1t %q/incuscenter-backup-*.db.gz 2>/dev/null | tail -n +%d | xargs -r rm -f", remoteDir, keepLast+1)
-	}
 	sess.Stdin = bytes.NewReader(data)
 	var stderr bytes.Buffer
 	sess.Stderr = &stderr
@@ -406,6 +495,9 @@ func deliverSSH(ctx context.Context, host, user, remoteDir, filename string, dat
 func deliverS3(ctx context.Context, endpoint, region, bucket, prefix, filename string, data []byte, accessKey, secretKey string) (string, error) {
 	if endpoint == "" || bucket == "" || accessKey == "" || secretKey == "" {
 		return "", errors.New("s3_endpoint, s3_bucket, s3_access_key, and secret key are required")
+	}
+	if err := outbound.Check(endpoint); err != nil {
+		return "", fmt.Errorf("invalid s3_endpoint: %w", err)
 	}
 	if region == "" {
 		region = "us-east-1"
@@ -464,7 +556,7 @@ func deliverS3(ctx context.Context, endpoint, region, bucket, prefix, filename s
 		accessKey, scope, signedHeaders, signature)
 	req.Header.Set("Authorization", authHeader)
 
-	client := &http.Client{Timeout: 5 * time.Minute}
+	client := outbound.NewSafeClient(5 * time.Minute)
 	resp, err := client.Do(req)
 	if err != nil {
 		return rawURL, fmt.Errorf("s3 upload: %w", err)

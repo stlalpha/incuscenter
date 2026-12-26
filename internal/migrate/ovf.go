@@ -94,6 +94,9 @@ func ParseOVF(data []byte) (*OVFDescriptor, error) {
 	return desc, nil
 }
 
+// MaxOVADiskBytes caps total uncompressed virtual disk bytes extracted from an OVA archive.
+var MaxOVADiskBytes int64 = 50 << 30 // 50 GiB
+
 // ExtractOVA safely extracts an OVA tar archive into destDir, parses any .ovf descriptor,
 // and returns the descriptor plus the extracted primary disk path.
 func ExtractOVA(ovaPath, destDir string) (*OVFDescriptor, string, error) {
@@ -106,6 +109,7 @@ func ExtractOVA(ovaPath, destDir string) (*OVFDescriptor, string, error) {
 	tr := tar.NewReader(f)
 	var ovfDesc *OVFDescriptor
 	var diskPath string
+	var totalDiskBytes int64
 
 	for {
 		hdr, err := tr.Next()
@@ -134,16 +138,25 @@ func ExtractOVA(ovaPath, destDir string) (*OVFDescriptor, string, error) {
 			continue
 		}
 		if strings.HasSuffix(lower, ".vmdk") || strings.HasSuffix(lower, ".qcow2") || strings.HasSuffix(lower, ".raw") || strings.HasSuffix(lower, ".img") {
+			remaining := MaxOVADiskBytes - totalDiskBytes
+			if remaining <= 0 {
+				return nil, "", fmt.Errorf("OVA extracted disk size exceeds limit (%d bytes)", MaxOVADiskBytes)
+			}
 			outPath := filepath.Join(destDir, base)
 			out, err := os.Create(outPath)
 			if err != nil {
 				return nil, "", err
 			}
-			if _, err := io.Copy(out, tr); err != nil {
-				_ = out.Close()
+			n, err := io.Copy(out, io.LimitReader(tr, remaining+1))
+			_ = out.Close()
+			if err != nil {
 				return nil, "", err
 			}
-			_ = out.Close()
+			if n > remaining {
+				_ = os.Remove(outPath)
+				return nil, "", fmt.Errorf("OVA extracted disk %q exceeds maximum size limit (%d bytes)", base, MaxOVADiskBytes)
+			}
+			totalDiskBytes += n
 			if diskPath == "" {
 				diskPath = outPath
 			}

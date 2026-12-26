@@ -1269,6 +1269,22 @@ var schemaMigrations = []SchemaMigration{
 			return nil
 		},
 	},
+	{
+		Version: 11,
+		Name:    "0011_security_hardening_totp_and_sftp_host_key",
+		Apply: func(conn *sql.DB) error {
+			stmts := []string{
+				`ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT 0`,
+				`ALTER TABLE system_backup_config ADD COLUMN sftp_host_key TEXT NOT NULL DEFAULT ''`,
+			}
+			for _, st := range stmts {
+				if _, err := conn.Exec(st); err != nil && !containsSubstring(err.Error(), "duplicate column") {
+					return fmt.Errorf("migration 0011: %w", err)
+				}
+			}
+			return nil
+		},
+	},
 }
 
 const migration0010SQL = `

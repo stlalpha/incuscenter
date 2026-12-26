@@ -78,12 +78,23 @@ func (s *Server) handleImportVM(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
-			_, cpErr := io.Copy(f, part)
+			maxBytes := int64(20 << 30) // 20 GiB default cap
+			if raw := strings.TrimSpace(os.Getenv("INCUSCENTER_MAX_UPLOAD_BYTES")); raw != "" {
+				if parsed, pErr := strconv.ParseInt(raw, 10, 64); pErr == nil && parsed > 0 {
+					maxBytes = parsed
+				}
+			}
+			written, cpErr := io.Copy(f, io.LimitReader(part, maxBytes+1))
 			_ = f.Close()
 			_ = part.Close()
 			if cpErr != nil {
 				_ = os.RemoveAll(tmpDir)
 				writeError(w, http.StatusBadRequest, "upload stream interrupted: "+cpErr.Error())
+				return
+			}
+			if written > maxBytes {
+				_ = os.RemoveAll(tmpDir)
+				writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("uploaded file exceeds maximum allowed size (%d bytes)", maxBytes))
 				return
 			}
 			continue

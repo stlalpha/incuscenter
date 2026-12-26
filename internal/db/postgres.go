@@ -271,6 +271,20 @@ func migratePostgres(conn *sql.DB) error {
 			return fmt.Errorf("record postgres migration 10: %w", err)
 		}
 	}
+	if !applied[11] {
+		stmts := []string{
+			`ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_last_step BIGINT NOT NULL DEFAULT 0`,
+			`ALTER TABLE system_backup_config ADD COLUMN IF NOT EXISTS sftp_host_key TEXT NOT NULL DEFAULT ''`,
+		}
+		for _, st := range stmts {
+			if _, err := conn.Exec(st); err != nil {
+				return fmt.Errorf("postgres migration 11: %w", err)
+			}
+		}
+		if _, err := conn.Exec("INSERT INTO schema_migrations (version,name) VALUES (?,?)", 11, "0011_security_hardening_totp_and_sftp_host_key"); err != nil {
+			return fmt.Errorf("record postgres migration 11: %w", err)
+		}
+	}
 	return nil
 }
 

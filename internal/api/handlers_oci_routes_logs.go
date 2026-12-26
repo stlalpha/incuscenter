@@ -13,6 +13,7 @@ import (
 	"incuscenter/internal/auth"
 	"incuscenter/internal/crypto"
 	"incuscenter/internal/incus"
+	"incuscenter/internal/outbound"
 )
 
 var reSafeDomain = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]{1,250}$`)
@@ -362,6 +363,27 @@ func (s *Server) handleGenerateHTTPRouteConfig(w http.ResponseWriter, r *http.Re
 	})
 }
 
+// allowedProxyReloadCommand maps an explicit allowlist of reverse-proxy reload actions
+// to hardcoded argv vectors so user input is never executed through /bin/sh -c.
+func allowedProxyReloadCommand(raw string) ([]string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "caddy", "systemctl reload caddy":
+		return []string{"systemctl", "reload", "caddy"}, true
+	case "caddy reload":
+		return []string{"caddy", "reload", "--config", "/etc/caddy/Caddyfile"}, true
+	case "nginx", "systemctl reload nginx":
+		return []string{"systemctl", "reload", "nginx"}, true
+	case "nginx -s reload":
+		return []string{"nginx", "-s", "reload"}, true
+	case "traefik", "systemctl reload traefik":
+		return []string{"systemctl", "reload", "traefik"}, true
+	case "haproxy", "systemctl reload haproxy":
+		return []string{"systemctl", "reload", "haproxy"}, true
+	default:
+		return nil, false
+	}
+}
+
 func (s *Server) handleDeployHTTPRouteConfig(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())
 	var req struct {
@@ -399,9 +421,14 @@ func (s *Server) handleDeployHTTPRouteConfig(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	reloadOut := ""
-	if strings.TrimSpace(req.ReloadCommand) != "" {
+	if rc := strings.TrimSpace(req.ReloadCommand); rc != "" {
+		reloadArgv, ok := allowedProxyReloadCommand(rc)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "unsupported reload_command (allowed: caddy, nginx, traefik, or systemctl reload caddy/nginx/traefik)")
+			return
+		}
 		if hc, ok := conn.(*incus.HTTPConnector); ok {
-			if res, rErr := hc.ExecCommandCapture(r.Context(), req.ProxyProject, req.ProxyInstance, []string{"/bin/sh", "-c", req.ReloadCommand}); rErr == nil {
+			if res, rErr := hc.ExecCommandCapture(r.Context(), req.ProxyProject, req.ProxyInstance, reloadArgv); rErr == nil {
 				reloadOut = strings.TrimSpace(res.Stdout + " " + res.Stderr)
 			}
 		}
@@ -500,6 +527,10 @@ func (s *Server) handleApplyLogForwarder(w http.ResponseWriter, r *http.Request)
 		if !strings.HasSuffix(pushURL, "/loki/api/v1/push") {
 			pushURL += "/loki/api/v1/push"
 		}
+		if err := outbound.Check(pushURL); err != nil {
+			writeError(w, http.StatusBadRequest, "Loki endpoint blocked by SSRF policy: "+err.Error())
+			return
+		}
 		nowNs := fmt.Sprintf("%d", time.Now().UTC().UnixNano())
 		payload, _ := json.Marshal(map[string]any{
 			"streams": []map[string]any{
@@ -515,7 +546,7 @@ func (s *Server) handleApplyLogForwarder(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+		resp, err := outbound.NewSafeClient(8 * time.Second).Do(req)
 		if err != nil {
 			_, _ = s.db.ExecContext(r.Context(), `UPDATE log_forwarders SET last_status = ? WHERE id = ?`, "error: "+err.Error(), id)
 			writeError(w, http.StatusBadGateway, err.Error())

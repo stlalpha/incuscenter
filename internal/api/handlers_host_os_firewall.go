@@ -21,11 +21,16 @@ var (
 	reSafeHostname = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]{0,62}$`)
 	reSafeTimezone = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$`)
 	reSafeUnit     = regexp.MustCompile(`^[a-zA-Z0-9@_.-]{1,128}$`)
-	reSafeSysctlK  = regexp.MustCompile(`^[a-z0-9_.-]{1,128}$`)
-	reSafeSysctlV  = regexp.MustCompile(`^[a-zA-Z0-9_ .:/-]{1,128}$`)
-	reSafePort     = regexp.MustCompile(`^[0-9]{1,5}(:[0-9]{1,5})?$`)
-	reSafeCIDR     = regexp.MustCompile(`^[0-9a-fA-F.:/]{3,45}$`)
+	reSafeSysctlK    = regexp.MustCompile(`^[a-z0-9_.-]{1,128}$`)
+	reSafeSysctlV    = regexp.MustCompile(`^[a-zA-Z0-9_ .:/-]{1,128}$`)
+	reSafePort       = regexp.MustCompile(`^[0-9]{1,5}(:[0-9]{1,5})?$`)
+	reSafeCIDR       = regexp.MustCompile(`^[0-9a-fA-F.:/]{3,45}$`)
+	reSafeRichRule   = regexp.MustCompile(`^rule\s+[a-zA-Z0-9_ .:/="-]{1,256}$`)
 )
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
+}
 
 func (s *Server) getSSHExecutor(ctx context.Context, hostID string) (incus.HostSSHExecutor, error) {
 	conn, _, err := s.collector.GetConnector(ctx, hostID)
@@ -153,8 +158,11 @@ func (s *Server) handlePatchHostOSConfig(w http.ResponseWriter, r *http.Request)
 			persistLines = append(persistLines, fmt.Sprintf("%s = %s", k, v))
 		}
 		if len(persistLines) > 0 {
-			content := strings.Join(persistLines, "\\n")
-			cmds = append(cmds, fmt.Sprintf("printf '%s\\n' | sudo -n tee /etc/sysctl.d/99-incuscenter.conf >/dev/null", content))
+			quotedArgs := make([]string, 0, len(persistLines))
+			for _, line := range persistLines {
+				quotedArgs = append(quotedArgs, shellSingleQuote(line))
+			}
+			cmds = append(cmds, fmt.Sprintf("printf '%%s\\n' %s | sudo -n tee /etc/sysctl.d/99-incuscenter.conf >/dev/null", strings.Join(quotedArgs, " ")))
 		}
 	}
 	if len(cmds) == 0 {
@@ -659,8 +667,12 @@ func (s *Server) handleDeleteHostFirewallRule(w http.ResponseWriter, r *http.Req
 			}
 			cmd = fmt.Sprintf("sudo -n firewall-cmd --permanent --remove-port=%s && sudo -n firewall-cmd --reload", p)
 		} else if strings.HasPrefix(req.DeleteToken, "rich:") {
-			rr := strings.ReplaceAll(strings.TrimPrefix(req.DeleteToken, "rich:"), "'", "")
-			cmd = fmt.Sprintf("sudo -n firewall-cmd --permanent --remove-rich-rule='%s' && sudo -n firewall-cmd --reload", rr)
+			rr := strings.TrimSpace(strings.TrimPrefix(req.DeleteToken, "rich:"))
+			if !reSafeRichRule.MatchString(rr) {
+				writeError(w, http.StatusBadRequest, "invalid firewalld rich rule token")
+				return
+			}
+			cmd = fmt.Sprintf("sudo -n firewall-cmd --permanent --remove-rich-rule=%s && sudo -n firewall-cmd --reload", shellSingleQuote(rr))
 		} else {
 			writeError(w, http.StatusBadRequest, "unsupported firewalld delete token")
 			return
@@ -763,8 +775,12 @@ func (s *Server) handleUpdateHostFirewallRule(w http.ResponseWriter, r *http.Req
 			}
 			delCmd = fmt.Sprintf("sudo -n firewall-cmd --permanent --remove-port=%s && sudo -n firewall-cmd --reload", p)
 		} else if strings.HasPrefix(req.DeleteToken, "rich:") {
-			rr := strings.ReplaceAll(strings.TrimPrefix(req.DeleteToken, "rich:"), "'", "")
-			delCmd = fmt.Sprintf("sudo -n firewall-cmd --permanent --remove-rich-rule='%s' && sudo -n firewall-cmd --reload", rr)
+			rr := strings.TrimSpace(strings.TrimPrefix(req.DeleteToken, "rich:"))
+			if !reSafeRichRule.MatchString(rr) {
+				writeError(w, http.StatusBadRequest, "invalid firewalld rich rule token")
+				return
+			}
+			delCmd = fmt.Sprintf("sudo -n firewall-cmd --permanent --remove-rich-rule=%s && sudo -n firewall-cmd --reload", shellSingleQuote(rr))
 		} else {
 			writeError(w, http.StatusBadRequest, "unsupported firewalld delete token")
 			return
