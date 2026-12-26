@@ -56,6 +56,7 @@ export interface DiagramWorkload {
   project: string;
   profiles: string[];
   primaryFabricId: string;
+  overlayIfaces: string[];
   primaryIP: string;
   allIPs: string[];
   nics: DiagramNic[];
@@ -119,6 +120,41 @@ type EdgeDensity = 'trunks' | 'detailed';
 function compactHostLabel(name: string): string {
   if (name.length <= 14) return name;
   return `${name.slice(0, 12)}…`;
+}
+
+/** True strictly for RFC 6598 Shared Address Space (100.64.0.0/10). */
+function isRfc6598CgnatIPv4(ip: string): boolean {
+  const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  return a === 100 && b >= 64 && b <= 127 && c >= 0 && c <= 255 && d >= 0 && d <= 255;
+}
+
+/**
+ * Classify whether a workload participates in an overlay/mesh network:
+ * - 'tailscale' only when an explicit tailscale* interface is observed on the instance
+ * - 'cgnat' when an explicit wg/zt overlay interface or RFC 6598 100.64.0.0/10 address is observed
+ */
+function classifyOverlayIngress(w: DiagramWorkload): 'tailscale' | 'cgnat' | null {
+  if (w.overlayIfaces.some((i) => /^tailscale\d*$/i.test(i))) {
+    return 'tailscale';
+  }
+  if (w.overlayIfaces.length > 0) {
+    return 'cgnat';
+  }
+  if (w.allIPs.some(isRfc6598CgnatIPv4)) {
+    return 'cgnat';
+  }
+  for (const p of w.proxies) {
+    const match = p.listen.match(/(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/);
+    if (match && isRfc6598CgnatIPv4(match[1])) {
+      return 'cgnat';
+    }
+  }
+  return null;
 }
 
 // =========================================================================
@@ -331,7 +367,9 @@ const WorkloadBoxNode: React.FC<NodeProps> = ({ data }) => {
         )}
       </div>
       <div className="flex items-center justify-between mt-1.5 text-[10px] font-mono">
-        <span className="text-slate-400 truncate">{w.primaryIP || (w.isRunning ? w.nics[0]?.fabricId : 'stopped')}</span>
+        <span className="text-slate-400 truncate">
+          {w.primaryIP || (w.isRunning ? w.nics[0]?.fabricId || 'no nic' : 'stopped')}
+        </span>
         {w.isRunning && (
           <span className="shrink-0">
             <span className="text-[#FFA23A]">{w.cpuPct.toFixed(1)}%</span>
@@ -679,17 +717,22 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
 
     // ---- Tier 0: External Uplinks & Ingress Gateways ----
     const hasOvn = fabrics.some((f) => f.kind === 'ovn');
-    const hasTailscale = allWorkloads.some(
-      (w) => w.allIPs.some((ip) => ip.startsWith('100.')) || w.proxies.some((p) => p.listen.includes('100.'))
-    );
+    const overlayKinds = allWorkloads.map(classifyOverlayIngress).filter(Boolean) as Array<'tailscale' | 'cgnat'>;
+    const hasOverlay = overlayKinds.length > 0;
+    const hasExplicitTailscale = overlayKinds.includes('tailscale');
     const ingressDefs: Array<{ id: string; label: string; sub: string; accent: string }> = [
       { id: 'ing:lan', label: 'Physical LAN / VLAN Trunk', sub: 'Host uplinks, bridges & VLAN tags', accent: '#FF7A1A' },
     ];
     if (hasOvn) {
       ingressDefs.push({ id: 'ing:ovn', label: 'OVN Uplink Router', sub: 'Managed virtual overlay gateway', accent: '#22D3EE' });
     }
-    if (hasTailscale) {
-      ingressDefs.push({ id: 'ing:ts', label: 'Overlay / Tailscale Mesh', sub: '100.64.0.0/10 CGNAT peer ingress', accent: '#38BDF8' });
+    if (hasOverlay) {
+      ingressDefs.push({
+        id: 'ing:overlay',
+        label: hasExplicitTailscale ? 'Tailscale / Overlay Mesh' : 'Overlay / CGNAT Mesh',
+        sub: hasExplicitTailscale ? 'tailscale0 · 100.64.0.0/10 ingress' : '100.64.0.0/10 · Inferred CGNAT overlay',
+        accent: '#38BDF8',
+      });
     }
 
     const ingGap = 240;
@@ -847,8 +890,10 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
 
     // ---- Cross-Domain Multi-Homed NIC Bridge Wires (in `network` mode) ----
     if (boundaryMode === 'network') {
+      const allFabricsById = new Map(fabrics.map((f) => [f.id, f]));
       if (edgeDensity === 'trunks') {
-        // Aggregate secondary-NIC attachments from Domain A -> Domain B (or -> LAN Uplink if physical NIC has no own box)
+        // Aggregate secondary-NIC attachments from Domain A -> Domain B
+        // Only connect directly to `ing:lan` when the secondary fabric is genuinely a physical NIC with no own frame!
         const bridgeCounts = new Map<string, { srcGrp: string; dstNode: string; dstLabel: string; count: number }>();
         for (const b of boxLayouts) {
           const srcGrpId = `grp:${b.group.id}`;
@@ -856,8 +901,9 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
             for (const nic of w.nics) {
               if (nic.fabricId === b.group.entityId) continue;
               const targetBoundary = boundaryIdByEntity.get(nic.fabricId);
-              const dstNode = targetBoundary || 'ing:lan';
-              if (dstNode === srcGrpId) continue;
+              const targetFabric = allFabricsById.get(nic.fabricId);
+              const dstNode = targetBoundary || (targetFabric?.kind === 'physical' ? 'ing:lan' : '');
+              if (!dstNode || dstNode === srcGrpId) continue;
               const key = `${srcGrpId}->${dstNode}`;
               const existing = bridgeCounts.get(key);
               if (existing) {
@@ -866,7 +912,7 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
                 bridgeCounts.set(key, {
                   srcGrp: srcGrpId,
                   dstNode,
-                  dstLabel: targetBoundary ? nic.fabricLabel : `${nic.fabricId} (LAN)`,
+                  dstLabel: targetBoundary ? nic.fabricLabel : `${nic.fabricId} (physical)`,
                   count: 1,
                 });
               }
@@ -907,26 +953,15 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
         }
       } else {
         // Detailed mode: draw each multi-homed guest's secondary NIC wire directly to its peer network boundary
+        // Only connect to `ing:lan` when the secondary fabric is genuinely `kind === 'physical'`
         let bIdx = 0;
         for (const b of boxLayouts) {
           for (const w of b.group.workloads) {
             for (const nic of w.nics) {
               if (nic.fabricId === b.group.entityId) continue;
               const targetBoundary = boundaryIdByEntity.get(nic.fabricId);
-              if (!targetBoundary) {
-                outEdges.push({
-                  id: `e:secnic:${w.key}:${nic.iface}->lan`,
-                  source: 'ing:lan',
-                  target: `w:${w.key}`,
-                  targetHandle: 't',
-                  type: 'bus',
-                  data: { laneDelta: -20 - (bIdx++ % 4) * 18, borderRadius: 14 },
-                  label: showEdgeLabels ? `${nic.iface}:${nic.fabricId}` : undefined,
-                  style: { stroke: '#34D399', strokeWidth: 1.5, strokeDasharray: '4 3', opacity: w.isRunning ? 0.78 : 0.25 },
-                  labelStyle: { fill: '#34D399' },
-                  markerEnd: { type: MarkerType.ArrowClosed, color: '#34D399' },
-                });
-              } else {
+              const targetFabric = allFabricsById.get(nic.fabricId);
+              if (targetBoundary) {
                 outEdges.push({
                   id: `e:secnic:${w.key}:${nic.iface}->${targetBoundary}`,
                   source: `w:${w.key}`,
@@ -935,6 +970,19 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
                   targetHandle: 't',
                   type: 'bus',
                   data: { laneDelta: -55 - (bIdx++ % 5) * 18, borderRadius: 14 },
+                  label: showEdgeLabels ? `${nic.iface}:${nic.fabricId}` : undefined,
+                  style: { stroke: '#34D399', strokeWidth: 1.5, strokeDasharray: '4 3', opacity: w.isRunning ? 0.78 : 0.25 },
+                  labelStyle: { fill: '#34D399' },
+                  markerEnd: { type: MarkerType.ArrowClosed, color: '#34D399' },
+                });
+              } else if (targetFabric?.kind === 'physical') {
+                outEdges.push({
+                  id: `e:secnic:${w.key}:${nic.iface}->lan`,
+                  source: 'ing:lan',
+                  target: `w:${w.key}`,
+                  targetHandle: 't',
+                  type: 'bus',
+                  data: { laneDelta: -20 - (bIdx++ % 4) * 18, borderRadius: 14 },
                   label: showEdgeLabels ? `${nic.iface}:${nic.fabricId}` : undefined,
                   style: { stroke: '#34D399', strokeWidth: 1.5, strokeDasharray: '4 3', opacity: w.isRunning ? 0.78 : 0.25 },
                   labelStyle: { fill: '#34D399' },
@@ -1067,21 +1115,20 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
       }
     }
 
-    // ---- Auto-Detected Inter-Service Proxy Peer Links & Overlay/Tailscale Ingress ----
+    // ---- Auto-Detected Inter-Service Proxy Peer Links & Overlay/CGNAT Ingress ----
     for (const w of allWorkloads) {
       const srcId = `w:${w.key}`;
-      const hasTs =
-        w.allIPs.some((ip) => ip.startsWith('100.')) || w.proxies.some((p) => p.listen.includes('100.'));
-      if (hasTs && hasTailscale) {
+      const overlayKind = classifyOverlayIngress(w);
+      if (overlayKind && hasOverlay) {
         outEdges.push({
-          id: `e:ts:${srcId}`,
-          source: 'ing:ts',
+          id: `e:overlay:${srcId}`,
+          source: 'ing:overlay',
           target: srcId,
           targetHandle: 't',
           type: 'bus',
           data: { laneDelta: -60, borderRadius: 18 },
           animated: true,
-          label: showEdgeLabels ? 'Tailscale' : undefined,
+          label: showEdgeLabels ? (overlayKind === 'tailscale' ? 'tailscale' : 'overlay') : undefined,
           style: { stroke: '#38BDF8', strokeWidth: 1.8, strokeDasharray: '5 3' },
           labelStyle: { fill: '#38BDF8' },
           markerEnd: { type: MarkerType.ArrowClosed, color: '#38BDF8' },

@@ -66,6 +66,7 @@ interface WorkloadNode {
   profiles: string[];
   primaryProfile: string;
   primaryFabricId: string;
+  overlayIfaces: string[];
   isRunning: boolean;
   primaryIP: string;
   allIPs: string[];
@@ -159,6 +160,20 @@ function extractIfaceIPv4(inst: Instance, iface: string): string | undefined {
   return undefined;
 }
 
+const UNATTACHED_FABRIC_ID = '__unattached__';
+
+function extractOverlayIfaces(inst: Instance): string[] {
+  const nets = inst.state?.network;
+  if (!nets) return [];
+  const out: string[] = [];
+  for (const iface of Object.keys(nets)) {
+    if (/^(tailscale\d*|wg\d*|zt[a-z0-9]+)$/i.test(iface)) {
+      out.push(iface);
+    }
+  }
+  return out;
+}
+
 function extractNics(inst: Instance): NicAttachment[] {
   const devs = inst.expanded_devices || inst.devices || {};
   const out: NicAttachment[] = [];
@@ -174,14 +189,6 @@ function extractNics(inst: Instance): NicAttachment[] {
       fabricLabel,
       vlan: vlan || undefined,
       ipv4: extractIfaceIPv4(inst, iface),
-    });
-  }
-  if (out.length === 0) {
-    out.push({
-      iface: 'eth0',
-      fabricId: 'incusbr0',
-      fabricLabel: 'incusbr0',
-      ipv4: extractIfaceIPv4(inst, 'eth0'),
     });
   }
   return out;
@@ -222,6 +229,7 @@ function fabricKindAndAccent(fabricId: string, managedType?: string): { kind: Fa
  * Secondary NICs remain attached and render as real cross-domain bridge wires!
  */
 function pickPrimaryFabricId(nics: NicAttachment[], netTypes: Map<string, string>): string {
+  if (nics.length === 0) return '';
   const rank = (nic: NicAttachment): number => {
     const base = nic.fabricId.split('/')[0];
     const kind = fabricKindAndAccent(nic.fabricId, netTypes.get(base)).kind;
@@ -232,7 +240,7 @@ function pickPrimaryFabricId(nics: NicAttachment[], netTypes: Map<string, string
     return 4;
   };
   const sorted = [...nics].sort((a, b) => rank(a) - rank(b) || a.iface.localeCompare(b.iface));
-  return sorted[0]?.fabricId || 'incusbr0';
+  return sorted[0]?.fabricId || '';
 }
 
 /**
@@ -298,12 +306,16 @@ function buildMermaidExport(
   for (const g of groups) {
     const sgId = sanitizeMermaidId(`grp_${g.id}`);
     lines.push(`  subgraph ${sgId}["${g.title} (${g.runningCount}/${g.workloads.length} up)"]`);
-    for (const w of g.workloads) {
-      const wid = sanitizeMermaidId(`w_${w.key}`);
-      const kind = w.inst.workload_kind === 'vm' ? 'VM' : 'LXC';
-      const ip = w.primaryIP ? ` · ${w.primaryIP}` : '';
-      const st = w.isRunning ? '●' : '○';
-      lines.push(`    ${wid}["${st} ${w.inst.name} (${kind}${ip}) [${compactHostLabel(w.member)}]"]`);
+    if (g.workloads.length === 0) {
+      lines.push(`    ${sanitizeMermaidId(`empty_${g.id}`)}["(no primary workloads)"]`);
+    } else {
+      for (const w of g.workloads) {
+        const wid = sanitizeMermaidId(`w_${w.key}`);
+        const kind = w.inst.workload_kind === 'vm' ? 'VM' : 'LXC';
+        const ip = w.primaryIP ? ` · ${w.primaryIP}` : '';
+        const st = w.isRunning ? '●' : '○';
+        lines.push(`    ${wid}["${st} ${w.inst.name} (${kind}${ip}) [${compactHostLabel(w.member)}]"]`);
+      }
     }
     lines.push('  end', '');
   }
@@ -366,7 +378,10 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
   const [boundaryMode, setBoundaryMode] = useState<BoundaryMode>('network');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchTerm, setSearchTerm] = useState('');
-  const [latestMetrics, setLatestMetrics] = useState<Record<string, LatestInstanceMetric>>({});
+  const [latestMetrics, setLatestMetrics] = useState<{
+    hostId: string;
+    map: Record<string, LatestInstanceMetric>;
+  }>({ hostId: '', map: {} });
 
   // Interactive cross-tier focus filter (Cards view)
   const [focusFabric, setFocusFabric] = useState<string | null>(null);
@@ -375,23 +390,35 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [copiedMermaid, setCopiedMermaid] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const canOperate = userRole === 'admin' || userRole === 'operator';
   const snapshot = snapshots.find((s) => s.host.id === selectedHostId) || snapshots[0];
+  const currentHostId = snapshot?.host.id || '';
+  const activeHostIdRef = React.useRef(currentHostId);
+  activeHostIdRef.current = currentHostId;
+  const metricsReqIdRef = React.useRef(0);
+
+  useEffect(() => {
+    setActionError(null);
+  }, [selectedKey, currentHostId]);
 
   const fetchMetrics = useCallback(async () => {
-    if (!snapshot?.host.id) return;
+    const reqHostId = currentHostId;
+    if (!reqHostId) return;
+    const reqId = ++metricsReqIdRef.current;
     try {
-      const res = await api.latestInstanceMetrics(snapshot.host.id);
+      const res = await api.latestInstanceMetrics(reqHostId);
+      if (activeHostIdRef.current !== reqHostId || metricsReqIdRef.current !== reqId) return;
       const map: Record<string, LatestInstanceMetric> = {};
       for (const m of res.instances || []) {
         map[`${m.project}/${m.instance_name}`] = m;
       }
-      setLatestMetrics(map);
+      setLatestMetrics({ hostId: reqHostId, map });
     } catch {
-      // Keep previous metrics
+      // Keep last metrics only if they belong to the currently selected host
     }
-  }, [snapshot?.host.id]);
+  }, [currentHostId]);
 
   useEffect(() => {
     fetchMetrics();
@@ -425,16 +452,18 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
     const profileDescByName = new Map((snapshot.profiles || []).map((p) => [p.name, p.description || '']));
     const projectDescByName = new Map((snapshot.projects || []).map((p) => [p.name, p.description || '']));
 
+    const activeMetricsMap = latestMetrics.hostId === snapshot.host.id ? latestMetrics.map : {};
     const q = searchTerm.trim().toLowerCase();
     const list: WorkloadNode[] = [];
 
     for (const inst of snapshot.instances || []) {
       const key = `${inst.project}/${inst.name}`;
-      const m = latestMetrics[key];
+      const m = activeMetricsMap[key];
       const isRunning = inst.status === 'Running';
       const nics = extractNics(inst);
       const proxies = extractProxies(inst);
       const ips = extractIPs(inst);
+      const overlayIfaces = extractOverlayIfaces(inst);
       const member = inst.location || snapshot.server_info?.environment?.server_name || snapshot.host.name;
       const profiles = inst.profiles && inst.profiles.length > 0 ? inst.profiles : ['default'];
       // In Incus, profiles are applied in order — the last profile in the stack has highest precedence
@@ -449,6 +478,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
         profiles,
         primaryProfile,
         primaryFabricId,
+        overlayIfaces,
         isRunning,
         primaryIP: ips[0] || '',
         allIPs: ips,
@@ -586,23 +616,56 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
       if (!g.members.includes(w.member)) g.members.push(w.member);
     };
 
+    // Pre-initialize all physical cluster members in `member` mode so idle nodes with 0 workloads stay visible
+    if (boundaryMode === 'member') {
+      for (const mInfo of memList) {
+        grpMap.set(`member:${mInfo.name}`, {
+          id: `member:${mInfo.name}`,
+          entityId: mInfo.name,
+          title: mInfo.name,
+          subtitle: `${mInfo.url.replace(/^https?:\/\//, '')} · ${mInfo.cpuTotal} CPU threads`,
+          kindBadge: mInfo.isLeader ? '★ LEADER' : 'MEMBER',
+          accent: mInfo.isLeader ? '#FF7A1A' : '#22D3EE',
+          workloads: [],
+          fabrics: [],
+          members: [mInfo.name],
+          totalRam: 0,
+          totalCpu: 0,
+          runningCount: 0,
+          memberMeta: mInfo,
+        });
+      }
+    }
+
     for (const w of list) {
       if (boundaryMode === 'network') {
-        const fab = fabMap.get(w.primaryFabricId);
-        const baseName = w.primaryFabricId.split('/')[0];
-        const netDesc = netMetaByName.get(baseName)?.description;
-        const subtitle = fab?.cidr
-          ? `${fab.cidr}${netDesc ? ` · ${netDesc}` : ''}`
-          : netDesc || (fab?.kind === 'physical' ? 'Direct physical L2 interface' : 'Isolated L2 bridge segment');
-        addToGroup(
-          `net:${w.primaryFabricId}`,
-          w.primaryFabricId,
-          fab?.label || w.primaryFabricId,
-          subtitle,
-          fab?.accent || '#38BDF8',
-          w,
-          fab?.kind?.toUpperCase() || 'BRIDGE'
-        );
+        if (!w.primaryFabricId) {
+          addToGroup(
+            `net:${UNATTACHED_FABRIC_ID}`,
+            UNATTACHED_FABRIC_ID,
+            'Unattached (No NIC)',
+            'Instances with no configured network devices',
+            '#64748B',
+            w,
+            'ISOLATED'
+          );
+        } else {
+          const fab = fabMap.get(w.primaryFabricId);
+          const baseName = w.primaryFabricId.split('/')[0];
+          const netDesc = netMetaByName.get(baseName)?.description;
+          const subtitle = fab?.cidr
+            ? `${fab.cidr}${netDesc ? ` · ${netDesc}` : ''}`
+            : netDesc || (fab?.kind === 'physical' ? 'Direct physical L2 interface' : 'Isolated L2 bridge segment');
+          addToGroup(
+            `net:${w.primaryFabricId}`,
+            w.primaryFabricId,
+            fab?.label || w.primaryFabricId,
+            subtitle,
+            fab?.accent || '#38BDF8',
+            w,
+            fab?.kind?.toUpperCase() || 'BRIDGE'
+          );
+        }
       } else if (boundaryMode === 'profile') {
         const pName = w.primaryProfile;
         const pDesc = profileDescByName.get(pName);
@@ -639,6 +702,38 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
           w,
           'PROJECT'
         );
+      }
+    }
+
+    // In `network` mode, include secondary-only non-physical fabrics (bridges/OVN/VLANs that no guest has as primary)
+    // so dual-NIC bridge wires terminate on the real network boundary instead of being misrouted to LAN!
+    if (boundaryMode === 'network') {
+      for (const fab of fabList) {
+        if (fab.kind === 'physical') continue;
+        const gId = `net:${fab.id}`;
+        if (!grpMap.has(gId)) {
+          const baseName = fab.id.split('/')[0];
+          const netDesc = netMetaByName.get(baseName)?.description;
+          const subtitle = fab.cidr
+            ? `${fab.cidr} · secondary-attached (${fab.workloads.length} ports)`
+            : netDesc
+              ? `${netDesc} · secondary-attached`
+              : `Secondary-attached L2 segment (${fab.workloads.length} ports)`;
+          grpMap.set(gId, {
+            id: gId,
+            entityId: fab.id,
+            title: fab.label,
+            subtitle,
+            kindBadge: fab.kind.toUpperCase(),
+            accent: fab.accent,
+            workloads: [],
+            fabrics: [fab.id],
+            members: Array.from(new Set(fab.workloads.map((w) => w.member))),
+            totalRam: 0,
+            totalCpu: 0,
+            runningCount: 0,
+          });
+        }
       }
     }
 
@@ -687,6 +782,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
     if (focusFabric && !w.nics.some((n) => n.fabricId === focusFabric)) return false;
     if (focusMember && w.member !== focusMember) return false;
     if (focusBoundary) {
+      if (focusBoundary === `net:${UNATTACHED_FABRIC_ID}`) return w.nics.length === 0;
       if (focusBoundary.startsWith('net:') && !w.nics.some((n) => n.fabricId === focusBoundary.slice(4))) return false;
       if (focusBoundary.startsWith('prof:') && !w.profiles.includes(focusBoundary.slice(5))) return false;
       if (focusBoundary.startsWith('member:') && w.member !== focusBoundary.slice(7)) return false;
@@ -736,25 +832,19 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
   const runAction = async (action: 'start' | 'stop' | 'restart') => {
     if (!snapshot || !selectedWorkload) return;
     setActionBusy(true);
+    setActionError(null);
     try {
       await api.instanceState(snapshot.host.id, selectedWorkload.inst.name, selectedWorkload.inst.project, action, false);
       onRefresh();
       setTimeout(fetchMetrics, 1500);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : `Failed to ${action} ${selectedWorkload.inst.name}`);
     } finally {
       setActionBusy(false);
     }
   };
 
-  if (!snapshot) {
-    return (
-      <div className="bg-white border border-slate-200 rounded-lg p-8 text-center text-sm text-slate-500">
-        No hosts registered yet.
-      </div>
-    );
-  }
-
-  const runningTotal = workloads.filter((w) => w.isRunning).length;
-
+  // Must run unconditionally before any early return (React Rules of Hooks)
   const diagramProps = useMemo(() => {
     const dFabrics: DiagramFabric[] = fabrics.map((f) => ({
       id: f.id,
@@ -801,6 +891,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
         project: w.project,
         profiles: w.profiles,
         primaryFabricId: w.primaryFabricId,
+        overlayIfaces: w.overlayIfaces,
         primaryIP: w.primaryIP,
         allIPs: w.allIPs,
         nics: w.nics,
@@ -811,6 +902,16 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
     }));
     return { fabrics: dFabrics, groups: dGroups, members: dMembers };
   }, [fabrics, groups, members]);
+
+  if (!snapshot) {
+    return (
+      <div className="bg-white border border-slate-200 rounded-lg p-8 text-center text-sm text-slate-500">
+        No hosts registered yet.
+      </div>
+    );
+  }
+
+  const runningTotal = workloads.filter((w) => w.isRunning).length;
 
   return (
     <div className="relative space-y-4">
@@ -1107,6 +1208,11 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
                     </div>
 
                     <div className="p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      {grp.workloads.length === 0 && (
+                        <div className="col-span-full px-3 py-3 rounded-lg bg-[#0E1216]/60 border border-dashed border-slate-800 text-[11px] font-mono text-slate-500 text-center">
+                          No primary workloads in this boundary
+                        </div>
+                      )}
                       {grp.workloads.map((w) => {
                         const hi = isWorkloadHighlighted(w);
                         const isSel = selectedKey === w.key;
@@ -1143,7 +1249,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
 
                             <div className="flex items-center justify-between gap-1 mt-1 text-[10px] font-mono">
                               <span className="text-slate-400 truncate">
-                                {w.primaryIP || (w.isRunning ? w.nics[0]?.fabricId : 'stopped')}
+                                {w.primaryIP || (w.isRunning ? w.nics[0]?.fabricId || 'no nic' : 'stopped')}
                               </span>
                               {w.isRunning && (
                                 <span className="shrink-0 text-slate-300">
@@ -1337,15 +1443,19 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
               <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-1">
                 Network Attachments
               </div>
-              {selectedWorkload.nics.map((n) => (
-                <div key={n.iface} className="flex justify-between gap-2 font-mono">
-                  <span className="text-slate-400">{n.iface}</span>
-                  <span className="text-right">
-                    <span className="text-[#22D3EE]">{n.fabricLabel}</span>
-                    {n.ipv4 && <span className="text-slate-400 ml-1.5">({n.ipv4})</span>}
-                  </span>
-                </div>
-              ))}
+              {selectedWorkload.nics.length === 0 ? (
+                <div className="font-mono text-slate-500">No NIC devices attached</div>
+              ) : (
+                selectedWorkload.nics.map((n) => (
+                  <div key={n.iface} className="flex justify-between gap-2 font-mono">
+                    <span className="text-slate-400">{n.iface}</span>
+                    <span className="text-right">
+                      <span className="text-[#22D3EE]">{n.fabricLabel}</span>
+                      {n.ipv4 && <span className="text-slate-400 ml-1.5">({n.ipv4})</span>}
+                    </span>
+                  </div>
+                ))
+              )}
               {selectedWorkload.allIPs.length > 0 && (
                 <div className="flex justify-between font-mono pt-1 border-t border-slate-800">
                   <span className="text-slate-400">All IPv4</span>
@@ -1387,28 +1497,35 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
             </div>
 
             {canOperate && (
-              <div className="grid grid-cols-3 gap-1.5 pt-2 border-t border-slate-700/60">
-                <button
-                  disabled={actionBusy || selectedWorkload.isRunning}
-                  onClick={() => runAction('start')}
-                  className="py-1.5 rounded bg-[#22D3EE]/15 hover:bg-[#22D3EE]/25 border border-[#22D3EE]/40 text-[#22D3EE] font-semibold flex items-center justify-center gap-1 disabled:opacity-35 cursor-pointer"
-                >
-                  <Play className="w-3 h-3" /> Start
-                </button>
-                <button
-                  disabled={actionBusy || !selectedWorkload.isRunning}
-                  onClick={() => runAction('restart')}
-                  className="py-1.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-semibold flex items-center justify-center gap-1 disabled:opacity-35 cursor-pointer"
-                >
-                  <RotateCw className="w-3 h-3" /> Restart
-                </button>
-                <button
-                  disabled={actionBusy || !selectedWorkload.isRunning}
-                  onClick={() => runAction('stop')}
-                  className="py-1.5 rounded bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-red-300 font-semibold flex items-center justify-center gap-1 disabled:opacity-35 cursor-pointer"
-                >
-                  <Square className="w-3 h-3" /> Stop
-                </button>
+              <div className="space-y-2 pt-2 border-t border-slate-700/60">
+                {actionError && (
+                  <div className="px-2.5 py-1.5 rounded bg-red-500/15 border border-red-500/40 text-red-300 text-[11px] font-mono break-words">
+                    {actionError}
+                  </div>
+                )}
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    disabled={actionBusy || selectedWorkload.isRunning}
+                    onClick={() => runAction('start')}
+                    className="py-1.5 rounded bg-[#22D3EE]/15 hover:bg-[#22D3EE]/25 border border-[#22D3EE]/40 text-[#22D3EE] font-semibold flex items-center justify-center gap-1 disabled:opacity-35 cursor-pointer"
+                  >
+                    <Play className="w-3 h-3" /> Start
+                  </button>
+                  <button
+                    disabled={actionBusy || !selectedWorkload.isRunning}
+                    onClick={() => runAction('restart')}
+                    className="py-1.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 font-semibold flex items-center justify-center gap-1 disabled:opacity-35 cursor-pointer"
+                  >
+                    <RotateCw className="w-3 h-3" /> Restart
+                  </button>
+                  <button
+                    disabled={actionBusy || !selectedWorkload.isRunning}
+                    onClick={() => runAction('stop')}
+                    className="py-1.5 rounded bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-red-300 font-semibold flex items-center justify-center gap-1 disabled:opacity-35 cursor-pointer"
+                  >
+                    <Square className="w-3 h-3" /> Stop
+                  </button>
+                </div>
               </div>
             )}
           </div>

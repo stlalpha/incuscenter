@@ -347,36 +347,52 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
   const [autoOrbit, setAutoOrbit] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  const [latestMetrics, setLatestMetrics] = useState<Record<string, LatestInstanceMetric>>({});
+  const [latestMetrics, setLatestMetrics] = useState<{
+    hostId: string;
+    map: Record<string, LatestInstanceMetric>;
+  }>({ hostId: '', map: {} });
   const [metricsUpdatedAt, setMetricsUpdatedAt] = useState<Date | null>(null);
   const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<HTMLDivElement | null>(null);
   const cameraGoalRef = useRef<{ pos: THREE.Vector3; target: THREE.Vector3 } | null>(null);
+  const savedCameraRef = useRef<{ hostId: string; pos: THREE.Vector3; target: THREE.Vector3 } | null>(null);
   const autoOrbitRef = useRef(autoOrbit);
   autoOrbitRef.current = autoOrbit;
 
   const canOperate = userRole === 'admin' || userRole === 'operator';
   const snapshot = snapshots.find((s) => s.host.id === selectedHostId) || snapshots[0];
+  const currentHostId = snapshot?.host.id || '';
+  const activeHostIdRef = useRef(currentHostId);
+  activeHostIdRef.current = currentHostId;
+  const metricsReqIdRef = useRef(0);
 
-  // Poll bulk latest instance metrics every 8 seconds
+  useEffect(() => {
+    setActionError(null);
+  }, [selectedKey, currentHostId]);
+
+  // Poll bulk latest instance metrics every 8 seconds (scoped strictly to currentHostId)
   const fetchLiveMetrics = useCallback(async () => {
-    if (!snapshot?.host.id) return;
+    const reqHostId = currentHostId;
+    if (!reqHostId) return;
+    const reqId = ++metricsReqIdRef.current;
     try {
-      const res = await api.latestInstanceMetrics(snapshot.host.id);
+      const res = await api.latestInstanceMetrics(reqHostId);
+      if (activeHostIdRef.current !== reqHostId || metricsReqIdRef.current !== reqId) return;
       const map: Record<string, LatestInstanceMetric> = {};
       for (const m of res.instances || []) {
         map[`${m.project}/${m.instance_name}`] = m;
       }
-      setLatestMetrics(map);
+      setLatestMetrics({ hostId: reqHostId, map });
       setMetricsUpdatedAt(new Date());
     } catch {
-      // Keep last known metrics on transient error
+      // Keep last known metrics only if they belong to the currently selected host
     }
-  }, [snapshot?.host.id]);
+  }, [currentHostId]);
 
   useEffect(() => {
     fetchLiveMetrics();
@@ -414,12 +430,13 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
       };
     }
 
+    const activeMetricsMap = latestMetrics.hostId === snapshot.host.id ? latestMetrics.map : {};
     const q = searchTerm.trim().toLowerCase();
     const allWorkloads: EnrichedWorkload[] = [];
 
     for (const inst of snapshot.instances || []) {
       const key = `${inst.project}/${inst.name}`;
-      const m = latestMetrics[key];
+      const m = activeMetricsMap[key];
       const isRunning = inst.status === 'Running';
       const memUsed = m?.mem_used_bytes ?? inst.state?.memory?.usage ?? 0;
       const memLimit = m?.mem_limit_bytes ?? inst.state?.memory?.total ?? 0;
@@ -610,7 +627,12 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
     scene.fog = new THREE.FogExp2('#06080C', 0.0145);
 
     const camera = new THREE.PerspectiveCamera(44, width / height, 0.1, 200);
-    camera.position.set(0, 18.5, 25.5);
+    const savedCam = savedCameraRef.current;
+    if (savedCam && savedCam.hostId === currentHostId) {
+      camera.position.copy(savedCam.pos);
+    } else {
+      camera.position.set(0, 18.5, 25.5);
+    }
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
@@ -626,12 +648,25 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
     controls.maxPolarAngle = Math.PI * 0.475;
     controls.minDistance = 5;
     controls.maxDistance = 68;
-    controls.target.set(0, 1.4, -1.5);
+    if (savedCam && savedCam.hostId === currentHostId) {
+      controls.target.copy(savedCam.target);
+    } else {
+      controls.target.set(0, 1.4, -1.5);
+    }
+    controls.update();
 
+    const saveCameraState = () => {
+      savedCameraRef.current = {
+        hostId: currentHostId,
+        pos: camera.position.clone(),
+        target: controls.target.clone(),
+      };
+    };
     const cancelFlyOnInteract = () => {
       cameraGoalRef.current = null;
     };
     controls.addEventListener('start', cancelFlyOnInteract);
+    controls.addEventListener('change', saveCameraState);
 
     // Lighting — McBros forge warm key on left + quenched electric cyan rim on right
     const ambient = new THREE.AmbientLight('#89A8BC', 0.65);
@@ -1242,9 +1277,11 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
     animate();
 
     return () => {
+      saveCameraState();
       cancelAnimationFrame(raf);
       ro.disconnect();
       controls.removeEventListener('start', cancelFlyOnInteract);
+      controls.removeEventListener('change', saveCameraState);
       controls.dispose();
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
@@ -1257,15 +1294,18 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
         mount.removeChild(renderer.domElement);
       }
     };
-  }, [members, workloadMap, vlanIndexMap, colorMode, showArcs, showLabels, showEmbers, selectedKey, snapshot?.networks?.length, summaryStats.totalNetBps]);
+  }, [currentHostId, members, workloadMap, vlanIndexMap, colorMode, showArcs, showLabels, showEmbers, selectedKey, snapshot?.networks?.length, summaryStats.totalNetBps]);
 
   const runAction = async (action: 'start' | 'stop' | 'restart') => {
     if (!snapshot || !selectedWorkload) return;
     setActionBusy(true);
+    setActionError(null);
     try {
       await api.instanceState(snapshot.host.id, selectedWorkload.inst.name, selectedWorkload.inst.project, action, false);
       onRefresh();
       setTimeout(fetchLiveMetrics, 1500);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : `Failed to ${action} ${selectedWorkload.inst.name}`);
     } finally {
       setActionBusy(false);
     }
@@ -1300,8 +1340,11 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
             <select
               value={snapshot.host.id}
               onChange={(e) => {
+                savedCameraRef.current = null;
+                cameraGoalRef.current = null;
                 setSelectedHostId(e.target.value);
                 setSelectedKey(null);
+                setMetricsUpdatedAt(null);
               }}
               className="px-2 py-1 text-xs rounded bg-[#13181D] border border-slate-700 text-slate-100"
             >
@@ -1721,10 +1764,15 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
               </div>
 
               {canOperate && (
-                <div className="pt-2 border-t border-slate-700/60">
-                  <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-2">
+                <div className="pt-2 border-t border-slate-700/60 space-y-2">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
                     Power Controls
                   </div>
+                  {actionError && (
+                    <div className="px-2.5 py-1.5 rounded bg-red-500/15 border border-red-500/40 text-red-300 text-[11px] font-mono break-words">
+                      {actionError}
+                    </div>
+                  )}
                   <div className="grid grid-cols-3 gap-1.5">
                     <button
                       disabled={actionBusy || selectedWorkload.isRunning}
