@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Shield, Server, Lock, AlertCircle, KeyRound, Copy, Check } from 'lucide-react';
+import { Shield, Lock, AlertCircle, KeyRound, Copy, Check } from 'lucide-react';
 import QRCode from 'qrcode';
 import { api } from '../api';
 import type { User } from '../types';
@@ -137,21 +137,43 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-[#0c1d2a] flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-white rounded-xl shadow-2xl overflow-hidden border border-slate-200">
-        <div className="bg-[#12354a] px-6 py-6 text-white border-b-4 border-teal-500">
+    <div
+      className="min-h-screen flex items-center justify-center p-4"
+      style={{
+        background:
+          'radial-gradient(circle at 18% 18%, rgba(255, 119, 5, 0.14), transparent 42%), radial-gradient(circle at 82% 82%, rgba(255, 0, 144, 0.12), transparent 45%), #1B1B1B',
+      }}
+    >
+      <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl overflow-hidden border border-slate-200">
+        <div className="relative bg-[#1B1B1B] px-6 py-6 text-white">
+          <div className="sm-gradient-bar absolute bottom-0 left-0 right-0 h-[3px]" />
           <div className="flex items-center gap-3">
-            <div className="p-2.5 bg-teal-500/20 rounded-lg border border-teal-400/30">
-              <Server className="w-6 h-6 text-teal-300" />
+            <div className="p-2 rounded-xl bg-white/5 border border-white/10">
+              <svg viewBox="0 0 28 28" className="w-7 h-7" aria-hidden="true">
+                <defs>
+                  <linearGradient id="sm-auth-grad" x1="0%" y1="100%" x2="100%" y2="0%">
+                    <stop offset="0%" stopColor="#FF7705" />
+                    <stop offset="50%" stopColor="#FF3C4B" />
+                    <stop offset="100%" stopColor="#FF0090" />
+                  </linearGradient>
+                </defs>
+                <path
+                  d="M18.6 7.8c-1.4-1.6-3.9-2.1-6.2-1.3-2.5.8-3.8 2.8-3.3 4.8.5 1.9 2.5 2.7 5.1 3.3 2.8.6 5.2 1.5 5.8 3.7.6 2.6-1.5 5.2-4.9 5.9-2.7.5-5.6-.3-7.1-2"
+                  fill="none"
+                  stroke="url(#sm-auth-grad)"
+                  strokeWidth="2.8"
+                  strokeLinecap="round"
+                />
+              </svg>
             </div>
             <div>
-              <div className="text-[11px] uppercase tracking-[0.14em] text-teal-300 font-semibold">
+              <div className="text-[11px] font-mono uppercase tracking-[0.14em] text-[#FF7705] font-medium">
                 Multi-Host Control Plane
               </div>
-              <h1 className="text-xl font-bold tracking-tight">IncusCenter</h1>
+              <h1 className="text-xl font-semibold tracking-tight">IncusCenter</h1>
             </div>
           </div>
-          <p className="text-xs text-slate-300 mt-3">
+          <p className="text-xs text-neutral-300 mt-3">
             {totpStep === 'verify'
               ? 'Enter the 6-digit code from your authenticator app or a single-use recovery code.'
               : totpStep === 'enroll'

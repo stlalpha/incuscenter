@@ -67,9 +67,10 @@ export function App() {
   const [user, setUser] = useState<User | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('incuscenter_theme') === 'dark';
+      const saved = localStorage.getItem('incuscenter_theme');
+      return saved ? saved === 'dark' : true;
     } catch {
-      return false;
+      return true;
     }
   });
 
@@ -248,7 +249,7 @@ export function App() {
 
   if (!authReady) {
     return (
-      <div className="min-h-screen bg-[#0c1d2a] text-slate-300 flex items-center justify-center text-sm">
+      <div className="min-h-screen bg-[#1B1B1B] text-[#eeeeee] flex items-center justify-center text-sm font-mono">
         Initializing IncusCenter...
       </div>
     );
@@ -295,31 +296,50 @@ export function App() {
 
   return (
     <div className="h-screen flex flex-col overflow-hidden bg-slate-100">
-      {/* Topbar (vSphere Client inspired) */}
-      <header className="h-12 bg-[#0f2433] text-white px-4 flex items-center justify-between border-b-2 border-teal-500 shrink-0">
+      {/* Topbar (Signal Mine Dark-First Control Plane Chrome) */}
+      <header className="relative h-12 bg-[#1B1B1B] text-white px-4 flex items-center justify-between shrink-0 border-b border-white/10">
+        <div className="sm-gradient-bar absolute bottom-0 left-0 right-0 h-[2px]" />
         <div className="flex items-center gap-4">
           <button
             onClick={() => setRoute({ kind: 'overview' })}
-            className="flex items-center gap-2 font-bold tracking-tight text-sm hover:text-teal-300 cursor-pointer"
+            className="flex items-center gap-2.5 font-semibold tracking-tight text-sm hover:opacity-90 transition cursor-pointer"
           >
-            <Server className="w-4 h-4 text-teal-400" />
-            <span>IncusCenter</span>
+            <svg viewBox="0 0 28 28" className="w-6 h-6 shrink-0" aria-hidden="true">
+              <defs>
+                <linearGradient id="sm-nav-grad" x1="0%" y1="100%" x2="100%" y2="0%">
+                  <stop offset="0%" stopColor="#FF7705" />
+                  <stop offset="50%" stopColor="#FF3C4B" />
+                  <stop offset="100%" stopColor="#FF0090" />
+                </linearGradient>
+              </defs>
+              <rect width="28" height="28" rx="7" fill="url(#sm-nav-grad)" fillOpacity="0.16" stroke="url(#sm-nav-grad)" strokeWidth="1.2" />
+              <path
+                d="M17.8 9.2c-1.1-1.3-3.1-1.7-5-1.1-2 .6-3.1 2.2-2.7 3.8.4 1.5 2 2.2 4.1 2.6 2.3.5 4.2 1.2 4.6 3 .5 2.1-1.2 4.2-3.9 4.7-2.2.4-4.5-.2-5.7-1.6"
+                fill="none"
+                stroke="url(#sm-nav-grad)"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+              />
+            </svg>
+            <span className="font-semibold tracking-tight text-[15px]" style={{ fontFamily: 'var(--sm-font-heading)' }}>
+              IncusCenter
+            </span>
           </button>
 
           <div className="relative w-64 md:w-80">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+            <Search className="w-3.5 h-3.5 text-neutral-400 absolute left-2.5 top-2" />
             <input
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search hosts, instances, IPs, OCI..."
-              className="w-full pl-8 pr-14 py-1 text-xs bg-[#173347] border border-slate-600 rounded text-white placeholder-slate-400 focus:outline-none focus:border-teal-400"
+              className="w-full pl-8 pr-14 py-1 text-xs bg-[#262626] border border-white/15 rounded-lg text-white placeholder-neutral-400 focus:outline-none focus:border-[#FF7705]"
             />
             <button
               type="button"
               onClick={() => setCmdOpen(true)}
               title="Open Command Palette (Ctrl+K)"
-              className="absolute right-1.5 top-1 px-1.5 py-0.5 text-[10px] font-mono bg-[#0f2433] border border-slate-600 rounded text-slate-300 hover:text-white hover:border-teal-400 cursor-pointer"
+              className="absolute right-1.5 top-1 px-1.5 py-0.5 text-[10px] font-mono bg-[#1B1B1B] border border-white/15 rounded text-neutral-300 hover:text-white hover:border-[#FF7705] cursor-pointer"
             >
               Ctrl K
             </button>
@@ -327,24 +347,24 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-3 text-xs">
-          <span className="hidden md:inline text-slate-400">
+          <span className="hidden md:inline text-neutral-400 font-mono text-[11px]">
             Inventory: {formatRelativeTime(generatedAt)}
           </span>
           <div className="relative">
             <button
               onClick={() => setBellOpen((b) => !b)}
               title="Notifications Inbox"
-              className="relative p-1.5 rounded hover:bg-[#173347] text-slate-300 hover:text-white cursor-pointer"
+              className="relative p-1.5 rounded-lg hover:bg-[#343434] text-neutral-300 hover:text-white transition cursor-pointer"
             >
               <Bell className="w-3.5 h-3.5" />
               {unreadNotifs > 0 && (
-                <span className="absolute -top-0.5 -right-0.5 px-1 min-w-[14px] h-[14px] text-[9px] font-bold bg-amber-500 text-slate-950 rounded-full flex items-center justify-center">
+                <span className="absolute -top-0.5 -right-0.5 px-1 min-w-[14px] h-[14px] text-[9px] font-bold bg-[#FF7705] text-[#1B1B1B] rounded-full flex items-center justify-center">
                   {unreadNotifs > 99 ? '99+' : unreadNotifs}
                 </span>
               )}
             </button>
             {bellOpen && (
-              <div className="absolute right-0 mt-2 w-80 bg-white border border-slate-200 rounded-lg shadow-2xl z-50 overflow-hidden text-slate-800">
+              <div className="absolute right-0 mt-2 w-80 bg-white border border-slate-200 rounded-xl shadow-2xl z-50 overflow-hidden text-slate-800">
                 <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
                   <span className="font-bold text-xs">Notifications ({unreadNotifs} unread)</span>
                   <button
@@ -388,29 +408,29 @@ export function App() {
           <button
             onClick={() => setDarkMode((d) => !d)}
             title={darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-            className="p-1.5 rounded hover:bg-[#173347] text-slate-300 hover:text-white cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-[#343434] text-neutral-300 hover:text-white transition cursor-pointer"
           >
-            {darkMode ? <Sun className="w-3.5 h-3.5 text-amber-300" /> : <Moon className="w-3.5 h-3.5" />}
+            {darkMode ? <Sun className="w-3.5 h-3.5 text-[#FF7705]" /> : <Moon className="w-3.5 h-3.5" />}
           </button>
           <button
             onClick={loadData}
             title="Refresh inventory"
-            className="p-1.5 rounded hover:bg-[#173347] text-slate-300 cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-[#343434] text-neutral-300 hover:text-white transition cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
-          <div className="flex items-center gap-2 pl-2 border-l border-slate-700">
-            <span className="font-semibold text-teal-300">{user.username}</span>
-            <span className="px-1.5 py-0.5 text-[10px] uppercase rounded bg-[#173347] text-slate-300 border border-slate-600">
+          <div className="flex items-center gap-2 pl-2 border-l border-white/15">
+            <span className="font-semibold text-[#FF7705]">{user.username}</span>
+            <span className="px-2 py-0.5 text-[10px] font-mono uppercase rounded-full bg-[#343434] text-[#eeeeee] border border-white/15">
               {user.role}
             </span>
             <button
               onClick={() => setTotpOpen(true)}
               title={user.totp_enabled ? 'Two-Factor Authentication (Enabled)' : 'Configure Two-Factor Authentication (2FA)'}
-              className={`px-1.5 py-0.5 text-[10px] rounded border flex items-center gap-1 cursor-pointer ${
+              className={`px-2 py-0.5 text-[10px] font-mono rounded-full border flex items-center gap-1 transition cursor-pointer ${
                 user.totp_enabled
-                  ? 'bg-emerald-900/50 text-emerald-300 border-emerald-600/60 hover:bg-emerald-800/60'
-                  : 'bg-[#173347] text-slate-300 border-slate-600 hover:text-white hover:border-teal-400'
+                  ? 'bg-[#00D9B5]/15 text-[#00D9B5] border-[#00D9B5]/40 hover:bg-[#00D9B5]/25'
+                  : 'bg-[#343434] text-neutral-300 border-white/15 hover:text-white hover:border-[#FF7705]'
               }`}
             >
               <Shield className="w-3 h-3" />
@@ -422,7 +442,7 @@ export function App() {
                 setUser(null);
               }}
               title="Sign out"
-              className="p-1.5 rounded hover:bg-[#173347] text-slate-300 hover:text-white cursor-pointer"
+              className="p-1.5 rounded-lg hover:bg-[#343434] text-neutral-300 hover:text-[#FF3C4B] transition cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
             </button>
