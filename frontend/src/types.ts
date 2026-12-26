@@ -169,6 +169,8 @@ export interface StoragePool {
 
 export interface StorageVolume {
   pool: string;
+  project?: string;
+  location?: string;
   name: string;
   type: string;
   content_type: string;
@@ -225,10 +227,12 @@ export interface HostSnapshot {
     };
   };
   resources?: HostResources;
+  member_resources?: Record<string, HostResources>;
   cluster_members?: ClusterMember[];
   projects: Array<{ name: string; description: string }>;
   instances: Instance[];
   storage_pools: StoragePool[];
+  member_storage_pools?: Record<string, StoragePool[]>;
   volumes: StorageVolume[];
   networks: Network[];
   profiles: Profile[];
@@ -237,6 +241,7 @@ export interface HostSnapshot {
   is_incus_os?: boolean;
   incus_os_version?: string;
   incus_os_metrics?: Record<string, number>;
+  cert_expiry_warnings?: string[];
 }
 
 export interface MetricPoint {

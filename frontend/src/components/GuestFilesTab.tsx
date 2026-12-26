@@ -9,9 +9,10 @@ interface GuestFilesTabProps {
   project: string;
   instanceName: string;
   userRole: Role;
+  isRunning: boolean;
 }
 
-export const GuestFilesTab: React.FC<GuestFilesTabProps> = ({ hostId, project, instanceName, userRole }) => {
+export const GuestFilesTab: React.FC<GuestFilesTabProps> = ({ hostId, project, instanceName, userRole, isRunning }) => {
   const canOperate = userRole === 'admin' || userRole === 'operator';
   const [curPath, setCurPath] = useState('/etc');
   const [kind, setKind] = useState<'directory' | 'file'>('directory');
@@ -222,7 +223,7 @@ export const GuestFilesTab: React.FC<GuestFilesTabProps> = ({ hostId, project, i
         />
       )}
     </div>
-    <GuestUpdatesAndScripts hostId={hostId} project={project} instanceName={instanceName} isRunning={true} />
+    <GuestUpdatesAndScripts hostId={hostId} project={project} instanceName={instanceName} isRunning={isRunning} />
     </>
   );
 };

@@ -101,8 +101,10 @@ export const InstanceHardwareModal: React.FC<Props> = ({ snapshot, instance, onC
     const body: Record<string, unknown> = { project: instance.project || 'default' };
     if (limitsCPU.trim()) body.limits_cpu = limitsCPU.trim();
     if (limitsCPUNodes.trim()) body.limits_cpu_nodes = limitsCPUNodes.trim();
-    if (secureBoot !== '') body.secure_boot = secureBoot === 'true';
-    if (securityCSM !== '') body.security_csm = securityCSM === 'true';
+    if (instance.type === 'virtual-machine') {
+      if (secureBoot !== '') body.secure_boot = secureBoot === 'true';
+      if (securityCSM !== '') body.security_csm = securityCSM === 'true';
+    }
     if (gpuPCI.trim()) {
       body.gpu = { pci: gpuPCI.trim(), gputype: gpuType, mig_ci: gpuMigCI.trim(), mig_gi: gpuMigGI.trim() };
     }
@@ -208,22 +210,26 @@ export const InstanceHardwareModal: React.FC<Props> = ({ snapshot, instance, onC
                 <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">NUMA Nodes (`limits.cpu.nodes`)</label>
                 <input value={limitsCPUNodes} onChange={(e) => setLimitsCPUNodes(e.target.value)} placeholder="e.g. 0 or 0,1" className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent font-mono" />
               </div>
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">UEFI SecureBoot</label>
-                <select value={secureBoot} onChange={(e) => setSecureBoot(e.target.value as '' | 'true' | 'false')} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
-                  <option value="">Unchanged</option>
-                  <option value="true">Enabled</option>
-                  <option value="false">Disabled</option>
-                </select>
-              </div>
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">UEFI Legacy CSM</label>
-                <select value={securityCSM} onChange={(e) => setSecurityCSM(e.target.value as '' | 'true' | 'false')} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
-                  <option value="">Unchanged</option>
-                  <option value="true">Enabled</option>
-                  <option value="false">Disabled</option>
-                </select>
-              </div>
+              {instance.type === 'virtual-machine' && (
+                <>
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">UEFI SecureBoot</label>
+                    <select value={secureBoot} onChange={(e) => setSecureBoot(e.target.value as '' | 'true' | 'false')} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
+                      <option value="">Unchanged</option>
+                      <option value="true">Enabled</option>
+                      <option value="false">Disabled</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">UEFI Legacy CSM</label>
+                    <select value={securityCSM} onChange={(e) => setSecurityCSM(e.target.value as '' | 'true' | 'false')} className="w-full px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-transparent">
+                      <option value="">Unchanged</option>
+                      <option value="true">Enabled</option>
+                      <option value="false">Disabled</option>
+                    </select>
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Host GPU Dropdown */}

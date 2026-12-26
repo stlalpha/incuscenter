@@ -167,7 +167,7 @@ export const ReplicationView: React.FC<ReplicationViewProps> = ({ snapshots, use
                 <select value={newPol.target_type} onChange={(e) => setNewPol({ ...newPol, target_type: e.target.value })} className="px-2 py-1.5 rounded border border-slate-300">
                   <option value="local_dir">Local Directory</option>
                   <option value="nfs_path">NFS Mount Path</option>
-                  <option value="s3_compatible">S3-Compatible (planned)</option>
+                  <option value="s3_compatible" disabled>S3-Compatible (not yet available)</option>
                 </select>
                 <input placeholder="Target path (/var/backups/incuscenter)" value={newPol.target_path} onChange={(e) => setNewPol({ ...newPol, target_path: e.target.value })} className="col-span-2 px-2 py-1.5 rounded border border-slate-300 font-mono" />
                 <input type="number" min={1} value={newPol.retention_count} onChange={(e) => setNewPol({ ...newPol, retention_count: Number(e.target.value) || 7 })} placeholder="Retention count" className="px-2 py-1.5 rounded border border-slate-300" title="Number of archives to keep" />

@@ -32,11 +32,14 @@ import type {
   User,
 } from './types';
 
+export const UNAUTHORIZED_EVENT = 'incuscenter:unauthorized';
+
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   const res = await fetch(url, {
     credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'IncusCenter',
       ...(options.headers || {}),
     },
     ...options,
@@ -51,6 +54,9 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     }
   }
   if (!res.ok) {
+    if (res.status === 401 && !url.startsWith('/api/v1/auth/login') && !url.startsWith('/api/v1/auth/status')) {
+      window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
+    }
     const msg = (data as { error?: string })?.error || `HTTP ${res.status}`;
     throw new Error(msg);
   }

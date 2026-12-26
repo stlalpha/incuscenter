@@ -21,6 +21,7 @@ import {
   Edit3,
   Disc,
   Tag,
+  Server,
 } from 'lucide-react';
 import { api, formatBytes } from '../api';
 import type { HostSnapshot, Instance, Role, TagAssignment, TagCategory } from '../types';
@@ -510,6 +511,14 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
               >
                 {inst.status}
               </span>
+              {inst.location && (
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-mono font-semibold rounded bg-blue-50 text-blue-700 border border-blue-200"
+                  title="Cluster member currently hosting this workload"
+                >
+                  <Server className="w-3 h-3" /> {inst.location}
+                </span>
+              )}
               {inst.protected && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium bg-amber-50 text-amber-800 border border-amber-200 rounded">
                   <ShieldAlert className="w-3 h-3" /> Delete Protected
@@ -834,7 +843,7 @@ export const InstanceDetail: React.FC<InstanceDetailProps> = ({
 
       {tab === 'files' && (
         <>
-          <GuestFilesTab hostId={snapshot.host.id} project={inst.project} instanceName={inst.name} userRole={userRole} />
+          <GuestFilesTab hostId={snapshot.host.id} project={inst.project} instanceName={inst.name} userRole={userRole} isRunning={inst.status === 'Running'} />
           <InstanceFileTransferSection hostId={snapshot.host.id} project={inst.project} instanceName={inst.name} canOperate={canOperate} />
         </>
       )}

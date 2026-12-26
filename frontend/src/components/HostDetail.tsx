@@ -49,7 +49,9 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
   const [showCreateWorkload, setShowCreateWorkload] = useState(false);
   const [showImportVM, setShowImportVM] = useState(false);
   const [selectedInsts, setSelectedInsts] = useState<string[]>([]);
+  const [memberFilter, setMemberFilter] = useState<string>('all');
   const [bulkMsg, setBulkMsg] = useState('');
+  const [memberActionMsg, setMemberActionMsg] = useState('');
   const [newProjName, setNewProjName] = useState('');
   const [newProjDesc, setNewProjDesc] = useState('');
   const [newProjCPU, setNewProjCPU] = useState('');
@@ -406,6 +408,11 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
                   {joinToken}
                 </div>
               )}
+              {memberActionMsg && (
+                <div className="p-2 rounded bg-amber-50 border border-amber-200 text-amber-900 font-medium">
+                  {memberActionMsg}
+                </div>
+              )}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                 {(snapshot.cluster_members || []).map((m) => (
                   <div key={m.server_name} className="border border-slate-200 rounded p-3 flex flex-col justify-between gap-2">
@@ -418,6 +425,9 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
                       </div>
                       <div className="text-[11px] text-slate-500 mt-0.5">
                         {m.database ? 'Database Voter' : 'Worker'} · {m.architecture}
+                        {snapshot.member_resources?.[m.server_name] && (
+                          <> · {snapshot.member_resources[m.server_name].cpu.total}c / {formatBytes(snapshot.member_resources[m.server_name].memory.total)}</>
+                        )}
                       </div>
                     </div>
                     {canSync && (
@@ -425,8 +435,13 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
                         <button
                           onClick={async () => {
                             if (!window.confirm(`Evacuate all workloads from cluster member "${m.server_name}" (Maintenance Mode)?`)) return;
-                            await api.setClusterMemberState(host.id, m.server_name, 'evacuate');
-                            onSync();
+                            setMemberActionMsg('');
+                            try {
+                              await api.setClusterMemberState(host.id, m.server_name, 'evacuate');
+                              onSync();
+                            } catch (err) {
+                              setMemberActionMsg(err instanceof Error ? err.message : `Failed to evacuate ${m.server_name}`);
+                            }
                           }}
                           className="flex-1 px-2 py-1 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold cursor-pointer"
                         >
@@ -435,8 +450,13 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
                         <button
                           onClick={async () => {
                             if (!window.confirm(`Restore workloads back to cluster member "${m.server_name}"?`)) return;
-                            await api.setClusterMemberState(host.id, m.server_name, 'restore');
-                            onSync();
+                            setMemberActionMsg('');
+                            try {
+                              await api.setClusterMemberState(host.id, m.server_name, 'restore');
+                              onSync();
+                            } catch (err) {
+                              setMemberActionMsg(err instanceof Error ? err.message : `Failed to restore ${m.server_name}`);
+                            }
                           }}
                           className="flex-1 px-2 py-1 rounded border border-teal-300 bg-teal-50 hover:bg-teal-100 text-teal-900 font-semibold cursor-pointer"
                         >
@@ -452,7 +472,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
 
           {/* Physical Hardware: GPUs, PCI, USB & Physical NICs (HO04, GP01, GP04, HW09) */}
           {hwDevices?.resources && (
-            <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
+            <div className="lg:col-span-3 bg-white border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2">
                   <Cpu className="w-4 h-4 text-teal-600" /> Physical Hardware, GPUs, PCI & NICs
@@ -572,8 +592,45 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
 
       {tab === 'monitor' && <MetricsCharts hostId={host.id} />}
 
-      {tab === 'workloads' && (
+      {tab === 'workloads' && (() => {
+        const members = Array.from(
+          new Set(snapshot.instances.map((i) => i.location).filter((loc): loc is string => Boolean(loc)))
+        ).sort();
+        const visibleInstances =
+          memberFilter === 'all'
+            ? snapshot.instances
+            : snapshot.instances.filter((i) => i.location === memberFilter);
+        const instKey = (i: Instance) => `${i.project || 'default'}/${i.name}`;
+        return (
         <div className="space-y-2.5">
+          {members.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-slate-500 font-medium mr-1">Cluster Member:</span>
+              <button
+                onClick={() => setMemberFilter('all')}
+                className={`px-2.5 py-1 rounded font-semibold cursor-pointer border ${
+                  memberFilter === 'all'
+                    ? 'bg-teal-50 text-teal-900 border-teal-300'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                All ({snapshot.instances.length})
+              </button>
+              {members.map((m) => (
+                <button
+                  key={m}
+                  onClick={() => setMemberFilter(m)}
+                  className={`px-2.5 py-1 rounded font-mono font-semibold cursor-pointer border ${
+                    memberFilter === m
+                      ? 'bg-teal-50 text-teal-900 border-teal-300'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {m} ({snapshot.instances.filter((i) => i.location === m).length})
+                </button>
+              ))}
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2">
               {canSync && selectedInsts.length > 0 && (
@@ -588,9 +645,23 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
                         if (!window.confirm(`Run bulk "${act}" on ${selectedInsts.length} selected workload(s)?`)) return;
                         setBulkMsg('');
                         try {
-                          const res = await api.bulkInstanceAction(host.id, { action: act, instances: selectedInsts });
-                          const ok = res.results.filter((r) => r.status === 'succeeded').length;
-                          const fail = res.results.length - ok;
+                          // Group selections by project so multi-project bulk actions target the right Incus project.
+                          const byProject = new Map<string, string[]>();
+                          for (const key of selectedInsts) {
+                            const slash = key.indexOf('/');
+                            const proj = slash >= 0 ? key.slice(0, slash) : 'default';
+                            const name = slash >= 0 ? key.slice(slash + 1) : key;
+                            const list = byProject.get(proj) || [];
+                            list.push(name);
+                            byProject.set(proj, list);
+                          }
+                          let ok = 0;
+                          let fail = 0;
+                          for (const [proj, names] of byProject.entries()) {
+                            const res = await api.bulkInstanceAction(host.id, { project: proj, action: act, instances: names });
+                            ok += res.results.filter((r) => r.status === 'succeeded').length;
+                            fail += res.results.filter((r) => r.status !== 'succeeded').length;
+                          }
                           setBulkMsg(`Bulk ${act}: ${ok} succeeded${fail > 0 ? `, ${fail} failed` : ''}.`);
                           setSelectedInsts([]);
                           onSync();
@@ -609,11 +680,13 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
             </div>
             <button
               onClick={() => {
-                const header = 'Name,Type,Status,vCPU,RAMLimit,Description\n';
-                const rows = snapshot.instances
+                const header = 'Name,Member,Project,Type,Status,vCPU,RAMLimit,Description\n';
+                const rows = visibleInstances
                   .map((i) =>
                     [
                       i.name,
+                      i.location || '',
+                      i.project || 'default',
                       i.workload_kind,
                       i.status,
                       i.expanded_config['limits.cpu'] || '',
@@ -644,14 +717,15 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
                   <th className="w-8 px-3 py-2.5">
                     <input
                       type="checkbox"
-                      checked={selectedInsts.length > 0 && selectedInsts.length === snapshot.instances.length}
+                      checked={visibleInstances.length > 0 && visibleInstances.every((i) => selectedInsts.includes(instKey(i)))}
                       onChange={(e) =>
-                        setSelectedInsts(e.target.checked ? snapshot.instances.map((i) => i.name) : [])
+                        setSelectedInsts(e.target.checked ? visibleInstances.map(instKey) : [])
                       }
                     />
                   </th>
                 )}
                 <th className="text-left px-4 py-2.5">Name</th>
+                {members.length > 0 && <th className="text-left px-4 py-2.5">Member</th>}
                 <th className="text-left px-4 py-2.5">Type</th>
                 <th className="text-left px-4 py-2.5">Status</th>
                 <th className="text-left px-4 py-2.5">IP Address</th>
@@ -662,7 +736,8 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {snapshot.instances.map((inst) => {
+              {visibleInstances.map((inst) => {
+                const key = instKey(inst);
                 const ip =
                   Object.entries(inst.state?.network ?? {})
                     .filter(([k]) => k !== 'lo')
@@ -681,7 +756,7 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
                     : inst.expanded_devices?.root?.size || '—';
                 return (
                   <tr
-                    key={`${inst.project}/${inst.name}`}
+                    key={key}
                     onClick={() => onSelectInstance(inst)}
                     className="hover:bg-teal-50/40 cursor-pointer"
                   >
@@ -689,16 +764,19 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
                       <td className="px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
-                          checked={selectedInsts.includes(inst.name)}
+                          checked={selectedInsts.includes(key)}
                           onChange={(e) =>
                             setSelectedInsts((prev) =>
-                              e.target.checked ? [...prev, inst.name] : prev.filter((n) => n !== inst.name)
+                              e.target.checked ? [...prev, key] : prev.filter((n) => n !== key)
                             )
                           }
                         />
                       </td>
                     )}
                     <td className="px-4 py-2.5 font-semibold text-teal-800">{inst.name}</td>
+                    {members.length > 0 && (
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600">{inst.location || '—'}</td>
+                    )}
                     <td className="px-4 py-2.5">
                       <span className="inline-flex items-center gap-1 font-medium text-slate-700">
                         {inst.workload_kind === 'vm' ? (
@@ -761,7 +839,8 @@ export const HostDetail: React.FC<HostDetailProps> = ({ snapshot, allSnapshots =
           </table>
         </div>
         </div>
-      )}
+        );
+      })()}
 
       {tab === 'storage' && (() => {
         const dirPoolsWithoutUsage = Array.from(

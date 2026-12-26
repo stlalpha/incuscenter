@@ -1,9 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { ChevronDown, ChevronUp, CheckCircle2, XCircle, Loader2, ListChecks, Radio } from 'lucide-react';
 import { api, formatRelativeTime } from '../api';
 import type { TaskRecord } from '../types';
 
-interface LiveIncusEvent {
+export interface LiveIncusEvent {
   id: string;
   ts: string;
   host_name: string;
@@ -14,38 +14,13 @@ interface LiveIncusEvent {
 
 interface TasksDockProps {
   tasks: TaskRecord[];
+  sseConnected: boolean;
+  liveEvents: LiveIncusEvent[];
 }
 
-export const TasksDock: React.FC<TasksDockProps> = ({ tasks }) => {
+export const TasksDock: React.FC<TasksDockProps> = ({ tasks, sseConnected, liveEvents }) => {
   const [open, setOpen] = useState(false);
   const [tab, setTab] = useState<'tasks' | 'events'>('tasks');
-  const [sseConnected, setSseConnected] = useState(false);
-  const [liveEvents, setLiveEvents] = useState<LiveIncusEvent[]>([]);
-
-  // Subscribe to live Incus lifecycle/operation events via Server-Sent Events (OB05, AU04)
-  useEffect(() => {
-    const es = new EventSource('/api/v1/events/stream', { withCredentials: true });
-    es.addEventListener('connected', () => setSseConnected(true));
-    es.addEventListener('incus', (msg) => {
-      try {
-        const ev = JSON.parse((msg as MessageEvent).data || '{}');
-        const meta = ev.metadata || {};
-        const entry: LiveIncusEvent = {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          ts: ev.timestamp || new Date().toISOString(),
-          host_name: ev.host_name || ev.host_id || 'host',
-          type: ev.type || 'event',
-          action: meta.action || meta.class || meta.description || ev.type || 'update',
-          source: meta.source || (Array.isArray(meta.resources?.instances) ? meta.resources.instances[0] : '') || ev.project || '—',
-        };
-        setLiveEvents((prev) => [entry, ...prev].slice(0, 100));
-      } catch {
-        /* ignore malformed event */
-      }
-    });
-    es.onerror = () => setSseConnected(false);
-    return () => es.close();
-  }, []);
 
   const runningCount = tasks.filter((t) => t.status === 'running' || t.status === 'pending').length;
   const failedCount = tasks.filter((t) => t.status === 'failed').length;

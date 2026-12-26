@@ -33,6 +33,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
   const vgaControlWsRef = useRef<WebSocket | null>(null);
   const spiceScreenRef = useRef<HTMLDivElement | null>(null);
   const spiceViewportRef = useRef<HTMLDivElement | null>(null);
+  const vgaGenRef = useRef(0);
   const [mode, setMode] = useState<'exec' | 'serial' | 'bootlog' | 'instlogs' | 'vga'>('exec');
   const [shell, setShell] = useState('auto');
   const [connected, setConnected] = useState(false);
@@ -49,6 +50,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
   const isVM = instanceType === 'virtual-machine';
 
   const disconnectVGA = () => {
+    vgaGenRef.current += 1;
     if (spiceRef.current) {
       try {
         spiceRef.current.stop();
@@ -91,9 +93,11 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
 
   const connectVGA = async () => {
     disconnectVGA();
+    const myGen = ++vgaGenRef.current;
     setVgaStatus('Allocating Incus SPICE/VGA session...');
     try {
       const sess = await api.createVGASession(hostId, instanceName, project);
+      if (vgaGenRef.current !== myGen) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsBase = `${proto}//${window.location.host}/api/v1/hosts/${encodeURIComponent(hostId)}/instances/${encodeURIComponent(instanceName)}/console/vga-ws`;
 
@@ -120,6 +124,15 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
           };
         });
 
+        if (vgaGenRef.current !== myGen) {
+          try {
+            ctrlWs.close();
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
+
         ctrlWs.onclose = () => {
           if (vgaControlWsRef.current === ctrlWs) {
             vgaControlWsRef.current = null;
@@ -133,6 +146,7 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
         };
       }
 
+      if (vgaGenRef.current !== myGen) return;
       const qs = new URLSearchParams({ op: sess.operation_id, secret: sess.secret_io });
       const uri = `${wsBase}?${qs.toString()}`;
       setVgaStatus('Connecting SPICE display channel...');
@@ -142,6 +156,14 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
         password: '',
         scale_view: false,
         onsuccess: () => {
+          if (vgaGenRef.current !== myGen) {
+            try {
+              sc.stop();
+            } catch {
+              /* ignore */
+            }
+            return;
+          }
           setVgaConnected(true);
           setVgaStatus('SPICE/VGA connected');
           window.setTimeout(() => {
@@ -150,17 +172,20 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
           }, 150);
         },
         onerror: (err: unknown) => {
+          if (vgaGenRef.current !== myGen) return;
           setVgaConnected(false);
           setVgaAgentActive(false);
           setVgaStatus(`SPICE error: ${err instanceof Error ? err.message : String(err)}`);
         },
         onagent: () => {
+          if (vgaGenRef.current !== myGen) return;
           setVgaAgentActive(true);
           setVgaStatus('SPICE/VGA connected (VDAGENT active)');
         },
       });
       spiceRef.current = sc;
     } catch (err) {
+      if (vgaGenRef.current !== myGen) return;
       disconnectVGA();
       setVgaStatus(err instanceof Error ? err.message : 'Failed to start SPICE/VGA session');
     }
@@ -312,15 +337,28 @@ export const ConsoleTab: React.FC<ConsoleTabProps> = ({
   };
 
   useEffect(() => {
-    const onResize = () => {
+    let resizeTimer: number | null = null;
+    const fitAndNotify = () => {
       if (mode !== 'exec' && mode !== 'serial') return;
-      fitRef.current?.fit();
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && termRef.current) {
-        wsRef.current.send(JSON.stringify({ type: 'resize', cols: termRef.current.cols, rows: termRef.current.rows }));
-      }
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        fitRef.current?.fit();
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && termRef.current) {
+          wsRef.current.send(JSON.stringify({ type: 'resize', cols: termRef.current.cols, rows: termRef.current.rows }));
+        }
+      }, 60);
     };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    window.addEventListener('resize', fitAndNotify);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+      observer = new ResizeObserver(fitAndNotify);
+      observer.observe(containerRef.current);
+    }
+    return () => {
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      window.removeEventListener('resize', fitAndNotify);
+      observer?.disconnect();
+    };
   }, [mode]);
 
   useEffect(() => {

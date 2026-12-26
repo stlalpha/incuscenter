@@ -25,13 +25,13 @@ import {
   Shield,
   Building2,
 } from 'lucide-react';
-import { api, formatBytes, formatRelativeTime } from './api';
+import { api, formatBytes, formatRelativeTime, UNAUTHORIZED_EVENT } from './api';
 import type { AlertEvent, HostSnapshot, Instance, TaskRecord, User } from './types';
 import { AuthScreen } from './components/AuthScreen';
 import { HostDetail } from './components/HostDetail';
 import { InstanceDetail } from './components/InstanceDetail';
 import { AdminViews } from './components/AdminViews';
-import { TasksDock } from './components/TasksDock';
+import { TasksDock, type LiveIncusEvent } from './components/TasksDock';
 import { TopologyView } from './components/TopologyView';
 import { OCIAppsView } from './components/OCIAppsView';
 import { AlertsView } from './components/AlertsView';
@@ -95,6 +95,9 @@ export function App() {
   const [totpOpen, setTotpOpen] = useState(false);
   const [unreadNotifs, setUnreadNotifs] = useState(0);
   const [bellOpen, setBellOpen] = useState(false);
+  const [pollError, setPollError] = useState('');
+  const [sseConnected, setSseConnected] = useState(false);
+  const [liveEvents, setLiveEvents] = useState<LiveIncusEvent[]>([]);
   const [recentNotifs, setRecentNotifs] = useState<
     Array<{ id: string; severity: string; title: string; message: string; is_read: boolean; created_at: string }>
   >([]);
@@ -143,8 +146,9 @@ export function App() {
         }
         return next;
       });
-    } catch {
-      /* ignore transient poll error */
+      setPollError('');
+    } catch (err) {
+      setPollError(err instanceof Error ? err.message : 'Failed to refresh inventory');
     }
   };
 
@@ -153,22 +157,52 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    const onUnauthorized = () => {
+      setUser(null);
+      setSseConnected(false);
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+  }, []);
+
+  useEffect(() => {
     if (!user) return;
     if (user.role === 'tenant_admin' || user.role === 'tenant_user') return;
     loadData();
     const timer = setInterval(loadData, 15000);
 
-    // Realtime SSE-driven inventory refresh (debounced 1.5s to avoid burst reloads)
+    // Unified realtime SSE stream (named events: 'connected' and 'incus') shared with TasksDock
     let es: EventSource | null = null;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     try {
-      es = new EventSource('/api/v1/events/stream');
-      es.onmessage = () => {
+      es = new EventSource('/api/v1/events/stream', { withCredentials: true });
+      es.addEventListener('connected', () => setSseConnected(true));
+      es.addEventListener('incus', (msg) => {
+        try {
+          const ev = JSON.parse((msg as MessageEvent).data || '{}');
+          const meta = ev.metadata || {};
+          const entry: LiveIncusEvent = {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            ts: ev.timestamp || new Date().toISOString(),
+            host_name: ev.host_name || ev.host_id || 'host',
+            type: ev.type || 'event',
+            action: meta.action || meta.class || meta.description || ev.type || 'update',
+            source:
+              meta.source ||
+              (Array.isArray(meta.resources?.instances) ? meta.resources.instances[0] : '') ||
+              ev.project ||
+              '—',
+          };
+          setLiveEvents((prev) => [entry, ...prev].slice(0, 100));
+        } catch {
+          /* ignore malformed event */
+        }
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
           loadData();
         }, 1500);
-      };
+      });
+      es.onerror = () => setSseConnected(false);
     } catch {
       /* ignore if SSE unsupported */
     }
@@ -176,6 +210,7 @@ export function App() {
     return () => {
       clearInterval(timer);
       if (debounceTimer) clearTimeout(debounceTimer);
+      setSseConnected(false);
       es?.close();
     };
   }, [user]);
@@ -240,7 +275,7 @@ export function App() {
           .flatMap((n) => n.addresses || [])
           .map((a) => a.address)
           .join(' ');
-        const hay = `${s.host.name} ${inst.name} ${inst.project} ${inst.workload_kind} ${inst.description} ${ips}`.toLowerCase();
+        const hay = `${s.host.name} ${inst.name} ${inst.location || ''} ${inst.project} ${inst.workload_kind} ${inst.description} ${ips}`.toLowerCase();
         if (hay.includes(query)) list.push({ snapshot: s, inst });
       }
     }
@@ -564,9 +599,16 @@ export function App() {
               <div className="pt-1 space-y-1">
                 {snapshots.map((snap) => {
                   const isExp = !!expandedHosts[snap.host.id];
-                  const matchingInsts = snap.instances.filter((i) =>
-                    !query || i.name.toLowerCase().includes(query) || snap.host.name.toLowerCase().includes(query)
-                  );
+                  const matchingInsts = snap.instances.filter((i) => {
+                    if (!query) return true;
+                    const ips = Object.values(i.state?.network ?? {})
+                      .flatMap((n) => n.addresses || [])
+                      .map((a) => a.address)
+                      .join(' ');
+                    return `${snap.host.name} ${i.name} ${i.location || ''} ${i.project} ${ips}`
+                      .toLowerCase()
+                      .includes(query);
+                  });
                   return (
                     <div key={snap.host.id}>
                       <div className="flex items-center">
@@ -627,11 +669,18 @@ export function App() {
                                 )}
                                 <span className="truncate">{inst.name}</span>
                               </span>
-                              <span
-                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                                  inst.status === 'Running' ? 'bg-emerald-500' : 'bg-slate-300'
-                                }`}
-                              />
+                              <span className="flex items-center gap-1.5 shrink-0">
+                                {inst.location && (snap.cluster_members?.length ?? 0) > 1 && (
+                                  <span className="text-[9px] font-mono text-slate-400 max-w-[64px] truncate" title={`Member: ${inst.location}`}>
+                                    {inst.location}
+                                  </span>
+                                )}
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    inst.status === 'Running' ? 'bg-emerald-500' : 'bg-slate-300'
+                                  }`}
+                                />
+                              </span>
                             </button>
                           ))}
                         </div>
@@ -769,6 +818,19 @@ export function App() {
 
         {/* Main Content Canvas */}
         <main className="flex-1 overflow-y-auto p-5">
+          {pollError && (
+            <div className="mb-4 px-3.5 py-2 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs flex items-center justify-between gap-3">
+              <span>Inventory refresh warning: {pollError}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button onClick={() => loadData()} className="underline font-semibold cursor-pointer">
+                  Retry
+                </button>
+                <button onClick={() => setPollError('')} className="text-amber-700 hover:text-amber-950 cursor-pointer">
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
           {route.kind === 'overview' && (
             <div className="space-y-5">
               <div>
@@ -933,6 +995,21 @@ export function App() {
             />
           )}
 
+          {route.kind === 'host' && !activeHostSnap && (
+            <div className="bg-white border border-slate-200 rounded-lg p-6 text-sm space-y-3">
+              <div className="font-semibold text-slate-900">Host not found or no longer registered</div>
+              <p className="text-xs text-slate-500">
+                The selected host may have been removed or is still loading from inventory.
+              </p>
+              <button
+                onClick={() => setRoute({ kind: 'overview' })}
+                className="px-3 py-1.5 text-xs font-semibold rounded bg-[#087363] text-white cursor-pointer"
+              >
+                Back to Overview
+              </button>
+            </div>
+          )}
+
           {route.kind === 'instance' && activeHostSnap && activeInstance && (
             <InstanceDetail
               snapshot={activeHostSnap}
@@ -952,6 +1029,33 @@ export function App() {
             />
           )}
 
+          {route.kind === 'instance' && (!activeHostSnap || !activeInstance) && (
+            <div className="bg-white border border-slate-200 rounded-lg p-6 text-sm space-y-3">
+              <div className="font-semibold text-slate-900">
+                Instance "{route.name}" is no longer present on this host
+              </div>
+              <p className="text-xs text-slate-500">
+                It may have been deleted, renamed, or migrated to another host.
+              </p>
+              <div className="flex gap-2">
+                {activeHostSnap && (
+                  <button
+                    onClick={() => setRoute({ kind: 'host', hostId: activeHostSnap.host.id })}
+                    className="px-3 py-1.5 text-xs font-semibold rounded bg-[#087363] text-white cursor-pointer"
+                  >
+                    Back to {activeHostSnap.host.name}
+                  </button>
+                )}
+                <button
+                  onClick={() => setRoute({ kind: 'overview' })}
+                  className="px-3 py-1.5 text-xs font-semibold rounded border border-slate-300 bg-white text-slate-700 cursor-pointer"
+                >
+                  Overview
+                </button>
+              </div>
+            </div>
+          )}
+
           {route.kind === 'tenants' && user.role === 'admin' && <TenantsAdminView snapshots={snapshots} />}
 
           {route.kind === 'admin' && (
@@ -966,7 +1070,7 @@ export function App() {
       </div>
 
       {/* Bottom vSphere-style Recent Tasks Dock (OB01 / OB02) */}
-      <TasksDock tasks={tasks} />
+      <TasksDock tasks={tasks} sseConnected={sseConnected} liveEvents={liveEvents} />
 
       <CommandPalette
         open={cmdOpen}

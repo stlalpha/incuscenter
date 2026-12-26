@@ -43,11 +43,19 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
 }) => {
   const [selectedHostId, setSelectedHostId] = useState<string>(initialHostId || snapshots[0]?.host.id || '');
   const [kindFilter, setKindFilter] = useState<'all' | WorkloadKind>('all');
+  const [memberFilter, setMemberFilter] = useState<string>('all');
   const [selectedInstName, setSelectedInstName] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const canOperate = userRole === 'admin' || userRole === 'operator';
   const snapshot = snapshots.find((s) => s.host.id === selectedHostId) || snapshots[0];
+  const clusterMemberNames = useMemo(
+    () =>
+      Array.from(
+        new Set((snapshot?.instances || []).map((i) => i.location).filter((loc): loc is string => Boolean(loc)))
+      ).sort(),
+    [snapshot]
+  );
 
   const { nodes, edges } = useMemo(() => {
     if (!snapshot) return { nodes: [] as Node[], edges: [] as Edge[] };
@@ -56,7 +64,9 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
     const builtEdges: Edge[] = [];
 
     const filteredInstances = snapshot.instances.filter(
-      (i) => kindFilter === 'all' || i.workload_kind === kindFilter
+      (i) =>
+        (kindFilter === 'all' || i.workload_kind === kindFilter) &&
+        (memberFilter === 'all' || i.location === memberFilter)
     );
 
     // Column 1: Networks (x = 40)
@@ -100,9 +110,14 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
       });
     });
 
-    // Column 2: Workloads (x = 380)
+    // Column 2: Workloads (multi-column grid when >10 instances so 39 workloads stay readable)
+    const workloadCols = filteredInstances.length > 20 ? 3 : filteredInstances.length > 10 ? 2 : 1;
+    const rowsPerCol = Math.max(1, Math.ceil(filteredInstances.length / workloadCols));
     filteredInstances.forEach((inst, idx) => {
-      const y = 30 + idx * 96;
+      const col = Math.floor(idx / rowsPerCol);
+      const row = idx % rowsPerCol;
+      const x = 360 + col * 290;
+      const y = 30 + row * 96;
       const isRunning = inst.status === 'Running';
       const ip =
         Object.entries(inst.state?.network ?? {})
@@ -119,7 +134,7 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
 
       builtNodes.push({
         id: `inst:${inst.name}`,
-        position: { x: 380, y },
+        position: { x, y },
         sourcePosition: Position.Right,
         targetPosition: Position.Left,
         style: {
@@ -197,7 +212,8 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
       });
     });
 
-    // Column 3: Custom Storage Volumes (x = 760)
+    // Column 3: Custom Storage Volumes (positioned to the right of all workload columns)
+    const volColX = 360 + workloadCols * 290 + 90;
     snapshot.volumes.forEach((vol, idx) => {
       const y = 30 + idx * 100;
       const pct =
@@ -206,7 +222,7 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
           : 0;
       builtNodes.push({
         id: `vol:${vol.name}`,
-        position: { x: 760, y },
+        position: { x: volColX, y },
         sourcePosition: Position.Right,
         targetPosition: Position.Left,
         style: {
@@ -289,7 +305,22 @@ export const TopologyView: React.FC<TopologyViewProps> = ({
           </select>
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
+        <div className="flex items-center gap-2 text-xs flex-wrap">
+          {clusterMemberNames.length > 1 && (
+            <select
+              value={memberFilter}
+              onChange={(e) => setMemberFilter(e.target.value)}
+              className="text-xs font-mono font-semibold px-2 py-1 border border-slate-300 rounded-md bg-slate-50"
+              title="Filter topology by cluster member"
+            >
+              <option value="all">All Members ({snapshot.instances.length})</option>
+              {clusterMemberNames.map((m) => (
+                <option key={m} value={m}>
+                  {m} ({snapshot.instances.filter((i) => i.location === m).length})
+                </option>
+              ))}
+            </select>
+          )}
           <span className="text-slate-500">Filter:</span>
           {(['all', 'container', 'oci', 'vm'] as const).map((k) => (
             <button
