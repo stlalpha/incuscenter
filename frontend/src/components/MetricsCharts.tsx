@@ -150,6 +150,12 @@ export const MetricsCharts: React.FC<MetricsChartsProps> = ({ hostId, instanceNa
           <ChartCard title="CPU Utilization (%)" subtitle="Derived from incus_cpu_seconds_total">
             <ResponsiveContainer width="100%" height={220}>
               <AreaChart data={chartData}>
+                <defs>
+                  <linearGradient id="smCpuGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#00D9B5" stopOpacity={0.34} />
+                    <stop offset="95%" stopColor="#00D9B5" stopOpacity={0.02} />
+                  </linearGradient>
+                </defs>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                 <XAxis dataKey="time" tick={{ fontSize: 11 }} stroke="#64748b" />
                 <YAxis tick={{ fontSize: 11 }} stroke="#64748b" unit="%" />
@@ -158,8 +164,8 @@ export const MetricsCharts: React.FC<MetricsChartsProps> = ({ hostId, instanceNa
                   type="monotone"
                   dataKey="cpu"
                   name="CPU %"
-                  stroke="#0d9488"
-                  fill="#ccfbf1"
+                  stroke="#00D9B5"
+                  fill="url(#smCpuGrad)"
                   strokeWidth={2}
                   connectNulls={false}
                 />
@@ -170,6 +176,12 @@ export const MetricsCharts: React.FC<MetricsChartsProps> = ({ hostId, instanceNa
           <ChartCard title="Memory Usage (GiB)" subtitle="Actual consumption vs. configured limit">
             <ResponsiveContainer width="100%" height={220}>
               <AreaChart data={chartData}>
+                <defs>
+                  <linearGradient id="smMemGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="#1491cc" stopOpacity={0.34} />
+                    <stop offset="95%" stopColor="#1491cc" stopOpacity={0.02} />
+                  </linearGradient>
+                </defs>
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                 <XAxis dataKey="time" tick={{ fontSize: 11 }} stroke="#64748b" />
                 <YAxis tick={{ fontSize: 11 }} stroke="#64748b" unit=" GiB" />
@@ -178,8 +190,8 @@ export const MetricsCharts: React.FC<MetricsChartsProps> = ({ hostId, instanceNa
                   type="monotone"
                   dataKey="memGiB"
                   name="Used GiB"
-                  stroke="#2563eb"
-                  fill="#dbeafe"
+                  stroke="#1491cc"
+                  fill="url(#smMemGrad)"
                   strokeWidth={2}
                   connectNulls={false}
                 />

@@ -1,0 +1,520 @@
+/* =========================================================================
+   Signal Mine Dark-First Brand Theme (standalone overlay for IncusCenter)
+   Core palette: #1B1B1B canvas, #242424 panels, #343434 elevated surfaces,
+   -45deg #FF7705 -> #FF3C4B -> #FF0090 primary CTAs, #00D9B5 healthy teal,
+   #1491cc info blue, #D2FC00 accent lime.
+   ========================================================================= */
+
+:root {
+  /* Signal Mine Brand Design Tokens */
+  --sm-black: #1B1B1B;
+  --sm-surface: #242424;
+  --sm-gray-dark: #343434;
+  --sm-gray-elevated: #2c2c2c;
+  --sm-gray-light: #eeeeee;
+  --sm-white: #ffffff;
+
+  --sm-orange: #FF7705;
+  --sm-coral: #FF3C4B;
+  --sm-pink: #FF0090;
+  --sm-purple: #2724B2;
+  --sm-teal: #00D9B5;
+  --sm-lime: #D2FC00;
+  --sm-blue: #1491cc;
+
+  --sm-gradient-primary: linear-gradient(-45deg, #FF7705, #FF3C4B, #FF0090);
+  --sm-gradient-green: linear-gradient(-45deg, #a5dc43, #51e651, #00D9B5);
+  --sm-gradient-blue: linear-gradient(-45deg, #00D9B5, #1491cc, #2724B2);
+  --sm-gradient-purple: linear-gradient(-45deg, #FF0090, #AF1DBF, #2724B2);
+  --sm-gradient-bg: linear-gradient(-45deg, #343434, #1B1B1B);
+
+  --sm-border: rgba(255, 255, 255, 0.10);
+  --sm-border-strong: rgba(255, 255, 255, 0.18);
+  --sm-shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.35);
+  --sm-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --sm-shadow-glow: 0 4px 20px rgba(255, 60, 75, 0.28);
+
+  --sm-font-heading: 'Inter Tight', system-ui, -apple-system, sans-serif;
+  --sm-font-body: 'Inter', system-ui, -apple-system, sans-serif;
+  --sm-font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --sm-ease: cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* Topology variables (light fallback) */
+  --topo-canvas: #f8fafc;
+  --topo-grid: #cbd5e1;
+  --topo-node-bg: #ffffff;
+  --topo-node-stopped-bg: #f8fafc;
+  --topo-minimap-bg: #ffffff;
+  --topo-minimap-node: #94a3b8;
+  --topo-minimap-mask: rgba(241, 245, 249, 0.7);
+}
+
+@layer base {
+  body {
+    font-family: var(--sm-font-body);
+  }
+  h1, h2, h3, h4 {
+    font-family: var(--sm-font-heading);
+    letter-spacing: -0.015em;
+  }
+  code, pre, .font-mono {
+    font-family: var(--sm-font-mono);
+  }
+}
+
+/* Signal Mine Signature Utilities */
+.sm-gradient-bar {
+  background: var(--sm-gradient-primary);
+}
+.sm-gradient-text {
+  background: var(--sm-gradient-primary);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* =========================================================================
+   Dark Mode Overrides ([data-theme="dark"])
+   Exact escaped utility selectors only — never broad [class*="..."] that
+   would hijack hover: utilities or make modal backdrops 100% opaque.
+   ========================================================================= */
+[data-theme="dark"] {
+  color-scheme: dark;
+  --topo-canvas: #161616;
+  --topo-grid: rgba(255, 255, 255, 0.08);
+  --topo-node-bg: #242424;
+  --topo-node-stopped-bg: #1e1e1e;
+  --topo-minimap-bg: #242424;
+  --topo-minimap-node: #4a4a4a;
+  --topo-minimap-mask: rgba(27, 27, 27, 0.78);
+}
+
+[data-theme="dark"] body {
+  background-color: var(--sm-black);
+  color: var(--sm-white);
+}
+
+/* Base surfaces */
+[data-theme="dark"] .bg-slate-100,
+[data-theme="dark"] .bg-slate-100\/80 {
+  background-color: var(--sm-black) !important;
+}
+[data-theme="dark"] .bg-white {
+  background-color: var(--sm-surface) !important;
+}
+[data-theme="dark"] .bg-white\/90,
+[data-theme="dark"] .bg-white\/95 {
+  background-color: rgba(36, 36, 36, 0.94) !important;
+}
+[data-theme="dark"] .bg-slate-50,
+[data-theme="dark"] .bg-slate-50\/80,
+[data-theme="dark"] .bg-slate-50\/70,
+[data-theme="dark"] .bg-slate-50\/50 {
+  background-color: var(--sm-gray-elevated) !important;
+}
+[data-theme="dark"] .bg-slate-200 {
+  background-color: var(--sm-gray-dark) !important;
+}
+[data-theme="dark"] .bg-slate-800 {
+  background-color: var(--sm-gray-dark) !important;
+}
+[data-theme="dark"] .bg-slate-900 {
+  background-color: var(--sm-black) !important;
+}
+
+/* Modal backdrops: preserve translucency + subtle blur */
+[data-theme="dark"] .bg-slate-900\/50,
+[data-theme="dark"] .bg-slate-900\/60,
+[data-theme="dark"] .bg-slate-900\/70,
+[data-theme="dark"] .bg-slate-900\/75,
+[data-theme="dark"] .bg-slate-900\/80,
+[data-theme="dark"] .bg-black\/50,
+[data-theme="dark"] .bg-black\/60 {
+  background-color: rgba(0, 0, 0, 0.65) !important;
+  backdrop-filter: blur(2px);
+}
+
+/* Align legacy navy chrome surfaces to Signal Mine dark palette */
+[data-theme="dark"] .bg-\[\#0b1622\],
+[data-theme="dark"] .bg-\[\#0c1d2a\],
+[data-theme="dark"] .bg-\[\#0f2433\] {
+  background-color: #141414 !important;
+}
+[data-theme="dark"] .bg-\[\#12354a\],
+[data-theme="dark"] .bg-\[\#173347\] {
+  background-color: var(--sm-gray-dark) !important;
+  color: #ffffff !important;
+}
+[data-theme="dark"] .hover\:bg-\[\#0d2738\]:hover,
+[data-theme="dark"] .hover\:bg-\[\#173347\]:hover {
+  background-color: #424242 !important;
+}
+
+/* Primary CTA Buttons -> Signal Mine Signature -45deg Gradient */
+[data-theme="dark"] .bg-\[\#087363\],
+[data-theme="dark"] .sm-btn-primary {
+  background: var(--sm-gradient-primary) !important;
+  color: #ffffff !important;
+  border: none !important;
+  border-radius: 8px;
+  font-family: var(--sm-font-heading);
+  letter-spacing: 0.01em;
+  box-shadow: var(--sm-shadow-glow);
+  transition: transform 0.2s var(--sm-ease), filter 0.2s var(--sm-ease), box-shadow 0.2s var(--sm-ease);
+}
+[data-theme="dark"] .bg-\[\#087363\]:hover,
+[data-theme="dark"] .hover\:bg-\[\#065d51\]:hover,
+[data-theme="dark"] .sm-btn-primary:hover {
+  filter: brightness(1.08);
+  box-shadow: 0 6px 24px rgba(255, 60, 75, 0.38);
+}
+
+/* Solid teal progress bars & buttons -> Signal Mine Teal with WCAG AAA dark ink */
+[data-theme="dark"] .bg-teal-600,
+[data-theme="dark"] .bg-teal-500 {
+  background-color: var(--sm-teal) !important;
+  color: #111111 !important;
+}
+[data-theme="dark"] .bg-teal-600.text-white,
+[data-theme="dark"] .bg-teal-500.text-white {
+  color: #111111 !important;
+}
+[data-theme="dark"] .hover\:bg-teal-700:hover,
+[data-theme="dark"] .hover\:bg-teal-600:hover {
+  filter: brightness(1.08);
+}
+[data-theme="dark"] .bg-indigo-600 {
+  background: var(--sm-gradient-purple) !important;
+  color: #ffffff !important;
+}
+[data-theme="dark"] .hover\:bg-indigo-500:hover,
+[data-theme="dark"] .hover\:bg-indigo-700:hover {
+  filter: brightness(1.1);
+}
+
+/* Cards & modals subtle Signal Mine dark elevation */
+[data-theme="dark"] .rounded-lg.bg-white,
+[data-theme="dark"] .rounded-xl.bg-white {
+  box-shadow: var(--sm-shadow-sm);
+}
+
+/* Semantic tinted surfaces (badges, callouts, active sidebar items) */
+[data-theme="dark"] .bg-teal-50,
+[data-theme="dark"] .bg-teal-50\/40,
+[data-theme="dark"] .bg-teal-50\/50 {
+  background-color: rgba(255, 119, 5, 0.13) !important;
+}
+[data-theme="dark"] .bg-teal-100 {
+  background-color: rgba(255, 119, 5, 0.22) !important;
+}
+[data-theme="dark"] .bg-emerald-50 {
+  background-color: rgba(0, 217, 181, 0.12) !important;
+}
+[data-theme="dark"] .bg-emerald-100 {
+  background-color: rgba(0, 217, 181, 0.20) !important;
+}
+[data-theme="dark"] .bg-amber-50 {
+  background-color: rgba(255, 119, 5, 0.14) !important;
+}
+[data-theme="dark"] .bg-amber-100 {
+  background-color: rgba(255, 119, 5, 0.24) !important;
+}
+[data-theme="dark"] .bg-orange-50 {
+  background-color: rgba(255, 119, 5, 0.14) !important;
+}
+[data-theme="dark"] .bg-orange-100 {
+  background-color: rgba(255, 119, 5, 0.24) !important;
+}
+[data-theme="dark"] .bg-red-50,
+[data-theme="dark"] .bg-rose-50 {
+  background-color: rgba(255, 60, 75, 0.14) !important;
+}
+[data-theme="dark"] .bg-red-100,
+[data-theme="dark"] .bg-rose-100 {
+  background-color: rgba(255, 60, 75, 0.24) !important;
+}
+[data-theme="dark"] .bg-indigo-50 {
+  background-color: rgba(255, 0, 144, 0.12) !important;
+}
+[data-theme="dark"] .bg-indigo-100 {
+  background-color: rgba(255, 0, 144, 0.22) !important;
+}
+[data-theme="dark"] .bg-cyan-50 {
+  background-color: rgba(0, 217, 181, 0.12) !important;
+}
+[data-theme="dark"] .bg-cyan-100 {
+  background-color: rgba(0, 217, 181, 0.22) !important;
+}
+[data-theme="dark"] .bg-blue-50,
+[data-theme="dark"] .bg-sky-50 {
+  background-color: rgba(20, 145, 204, 0.14) !important;
+}
+[data-theme="dark"] .bg-blue-100,
+[data-theme="dark"] .bg-sky-100 {
+  background-color: rgba(20, 145, 204, 0.24) !important;
+}
+[data-theme="dark"] .bg-purple-50 {
+  background-color: rgba(175, 29, 191, 0.14) !important;
+}
+[data-theme="dark"] .bg-purple-100 {
+  background-color: rgba(175, 29, 191, 0.24) !important;
+}
+
+/* Borders & dividers */
+[data-theme="dark"] .border-slate-100,
+[data-theme="dark"] .border-slate-200,
+[data-theme="dark"] .border-slate-300,
+[data-theme="dark"] .divide-slate-100 > :not(:last-child),
+[data-theme="dark"] .divide-slate-200 > :not(:last-child) {
+  border-color: var(--sm-border) !important;
+}
+[data-theme="dark"] .border-teal-600,
+[data-theme="dark"] .border-teal-500 {
+  border-color: var(--sm-orange) !important;
+}
+[data-theme="dark"] .border-teal-200,
+[data-theme="dark"] .border-teal-300,
+[data-theme="dark"] .border-orange-200,
+[data-theme="dark"] .border-orange-300 {
+  border-color: rgba(255, 119, 5, 0.35) !important;
+}
+[data-theme="dark"] .border-emerald-200,
+[data-theme="dark"] .border-emerald-300 {
+  border-color: rgba(0, 217, 181, 0.35) !important;
+}
+[data-theme="dark"] .border-amber-200,
+[data-theme="dark"] .border-amber-300 {
+  border-color: rgba(255, 119, 5, 0.40) !important;
+}
+[data-theme="dark"] .border-red-200,
+[data-theme="dark"] .border-red-300,
+[data-theme="dark"] .border-red-400,
+[data-theme="dark"] .border-rose-200,
+[data-theme="dark"] .border-rose-300 {
+  border-color: rgba(255, 60, 75, 0.45) !important;
+}
+[data-theme="dark"] .border-indigo-200,
+[data-theme="dark"] .border-indigo-300 {
+  border-color: rgba(255, 0, 144, 0.38) !important;
+}
+[data-theme="dark"] .border-cyan-200,
+[data-theme="dark"] .border-cyan-300 {
+  border-color: rgba(0, 217, 181, 0.35) !important;
+}
+[data-theme="dark"] .border-blue-200,
+[data-theme="dark"] .border-blue-300,
+[data-theme="dark"] .border-sky-200,
+[data-theme="dark"] .border-sky-300 {
+  border-color: rgba(20, 145, 204, 0.40) !important;
+}
+
+/* Neutral text (high-contrast crisp Signal Mine white/gray hierarchy) */
+[data-theme="dark"] .text-slate-900,
+[data-theme="dark"] .text-slate-800 {
+  color: #ffffff !important;
+}
+[data-theme="dark"] .text-slate-700,
+[data-theme="dark"] .text-slate-600 {
+  color: #eeeeee !important;
+}
+[data-theme="dark"] .text-slate-500 {
+  color: #a8a8a8 !important;
+}
+[data-theme="dark"] .text-slate-400 {
+  color: #7c7c7c !important;
+}
+
+/* Semantic high-contrast text on Signal Mine dark surfaces */
+[data-theme="dark"] .text-teal-700,
+[data-theme="dark"] .text-teal-800,
+[data-theme="dark"] .text-teal-900 {
+  color: #FF8C2E !important;
+}
+[data-theme="dark"] .text-teal-600,
+[data-theme="dark"] .text-teal-400,
+[data-theme="dark"] .text-teal-300 {
+  color: var(--sm-orange) !important;
+}
+[data-theme="dark"] .text-emerald-600,
+[data-theme="dark"] .text-emerald-700,
+[data-theme="dark"] .text-emerald-800,
+[data-theme="dark"] .text-emerald-900,
+[data-theme="dark"] .text-emerald-950 {
+  color: var(--sm-teal) !important;
+}
+[data-theme="dark"] .text-amber-600,
+[data-theme="dark"] .text-amber-700,
+[data-theme="dark"] .text-amber-800,
+[data-theme="dark"] .text-amber-900,
+[data-theme="dark"] .text-orange-600,
+[data-theme="dark"] .text-orange-700,
+[data-theme="dark"] .text-orange-800,
+[data-theme="dark"] .text-orange-900 {
+  color: #FFB04A !important;
+}
+[data-theme="dark"] .text-red-600,
+[data-theme="dark"] .text-red-700,
+[data-theme="dark"] .text-red-800,
+[data-theme="dark"] .text-red-900,
+[data-theme="dark"] .text-rose-600,
+[data-theme="dark"] .text-rose-700,
+[data-theme="dark"] .text-rose-800,
+[data-theme="dark"] .text-rose-900 {
+  color: #FF6B77 !important;
+}
+[data-theme="dark"] .text-indigo-600,
+[data-theme="dark"] .text-indigo-700,
+[data-theme="dark"] .text-indigo-800,
+[data-theme="dark"] .text-indigo-900 {
+  color: #FF5CB8 !important;
+}
+[data-theme="dark"] .text-cyan-600,
+[data-theme="dark"] .text-cyan-700,
+[data-theme="dark"] .text-cyan-800,
+[data-theme="dark"] .text-cyan-900 {
+  color: var(--sm-teal) !important;
+}
+[data-theme="dark"] .text-blue-600,
+[data-theme="dark"] .text-blue-700,
+[data-theme="dark"] .text-blue-800,
+[data-theme="dark"] .text-sky-600,
+[data-theme="dark"] .text-sky-700,
+[data-theme="dark"] .text-sky-800,
+[data-theme="dark"] .text-sky-900 {
+  color: #4BB8EB !important;
+}
+[data-theme="dark"] .text-purple-600,
+[data-theme="dark"] .text-purple-700,
+[data-theme="dark"] .text-purple-800 {
+  color: #D966EB !important;
+}
+
+/* Hover states (only active on :hover — never permanently tinting non-hovered rows) */
+[data-theme="dark"] .hover\:bg-slate-50:hover,
+[data-theme="dark"] .hover\:bg-slate-100:hover,
+[data-theme="dark"] .hover\:bg-slate-200:hover,
+[data-theme="dark"] .hover\:bg-slate-200\/70:hover {
+  background-color: var(--sm-gray-dark) !important;
+}
+[data-theme="dark"] .hover\:bg-teal-50:hover,
+[data-theme="dark"] .hover\:bg-teal-50\/40:hover,
+[data-theme="dark"] .hover\:bg-teal-50\/50:hover {
+  background-color: rgba(255, 119, 5, 0.14) !important;
+}
+[data-theme="dark"] .hover\:bg-teal-100:hover {
+  background-color: rgba(255, 119, 5, 0.28) !important;
+}
+[data-theme="dark"] .hover\:bg-emerald-100:hover {
+  background-color: rgba(0, 217, 181, 0.28) !important;
+}
+[data-theme="dark"] .hover\:bg-amber-100:hover {
+  background-color: rgba(255, 119, 5, 0.30) !important;
+}
+[data-theme="dark"] .hover\:bg-red-100:hover,
+[data-theme="dark"] .hover\:bg-red-200:hover,
+[data-theme="dark"] .hover\:bg-rose-100:hover {
+  background-color: rgba(255, 60, 75, 0.32) !important;
+}
+[data-theme="dark"] .hover\:bg-indigo-100:hover {
+  background-color: rgba(255, 0, 144, 0.28) !important;
+}
+[data-theme="dark"] .hover\:bg-cyan-100:hover {
+  background-color: rgba(0, 217, 181, 0.28) !important;
+}
+[data-theme="dark"] .hover\:text-slate-800:hover,
+[data-theme="dark"] .hover\:text-slate-700:hover {
+  color: #ffffff !important;
+}
+
+/* Form controls (skip transparent inputs like CommandPalette search bar) */
+[data-theme="dark"] input:not([type="checkbox"]):not([type="radio"]):not(.bg-transparent),
+[data-theme="dark"] select:not(.bg-transparent),
+[data-theme="dark"] textarea:not(.bg-transparent) {
+  background-color: #141414 !important;
+  color: #ffffff !important;
+  border-color: var(--sm-border-strong) !important;
+  border-radius: 8px;
+  transition: border-color 0.2s var(--sm-ease), box-shadow 0.2s var(--sm-ease);
+}
+[data-theme="dark"] input.bg-transparent {
+  background-color: transparent !important;
+  color: #ffffff !important;
+}
+[data-theme="dark"] input:not([type="checkbox"]):not([type="radio"]):not(.bg-transparent):focus,
+[data-theme="dark"] select:not(.bg-transparent):focus,
+[data-theme="dark"] textarea:not(.bg-transparent):focus {
+  outline: none !important;
+  border-color: var(--sm-orange) !important;
+  box-shadow: 0 0 0 2px rgba(255, 119, 5, 0.22) !important;
+}
+[data-theme="dark"] input:disabled,
+[data-theme="dark"] select:disabled,
+[data-theme="dark"] textarea:disabled {
+  background-color: #202020 !important;
+  color: #888888 !important;
+}
+[data-theme="dark"] input::placeholder,
+[data-theme="dark"] textarea::placeholder {
+  color: #777777 !important;
+}
+
+/* React Flow Topology controls */
+[data-theme="dark"] .react-flow__controls {
+  background: var(--sm-surface) !important;
+  border: 1px solid var(--sm-border) !important;
+  border-radius: 8px;
+  overflow: hidden;
+}
+[data-theme="dark"] .react-flow__controls-button {
+  background: var(--sm-surface) !important;
+  border-bottom-color: var(--sm-border) !important;
+  fill: #eeeeee !important;
+  color: #eeeeee !important;
+}
+[data-theme="dark"] .react-flow__controls-button:hover {
+  background: var(--sm-gray-dark) !important;
+}
+[data-theme="dark"] .react-flow__minimap {
+  border: 1px solid var(--sm-border) !important;
+  border-radius: 8px;
+}
+
+/* Recharts dark mode readability */
+[data-theme="dark"] .recharts-cartesian-grid line {
+  stroke: rgba(255, 255, 255, 0.08) !important;
+}
+[data-theme="dark"] .recharts-text {
+  fill: #a8a8a8 !important;
+  font-family: var(--sm-font-mono);
+}
+[data-theme="dark"] .recharts-default-tooltip {
+  background-color: #1B1B1B !important;
+  border: 1px solid var(--sm-border-strong) !important;
+  border-radius: 8px !important;
+  box-shadow: var(--sm-shadow-md) !important;
+  color: #ffffff !important;
+}
+
+/* Scrollbars */
+[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: #3d3d3d;
+}
+[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background: #555555;
+}
