@@ -785,6 +785,10 @@ func (s *Server) withMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		if s.requestScheme(r) == "https" {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
 		w.Header().Add("Vary", "Origin")
 
 		origin := r.Header.Get("Origin")
@@ -854,6 +858,19 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/svg+xml")
 	case strings.HasSuffix(clean, ".json"):
 		w.Header().Set("Content-Type", "application/json")
+	case strings.HasSuffix(clean, ".woff2"):
+		w.Header().Set("Content-Type", "font/woff2")
+	case strings.HasSuffix(clean, ".woff"):
+		w.Header().Set("Content-Type", "font/woff")
+	case strings.HasSuffix(clean, ".ttf"):
+		w.Header().Set("Content-Type", "font/ttf")
+	case strings.HasSuffix(clean, ".png"):
+		w.Header().Set("Content-Type", "image/png")
+	case strings.HasSuffix(clean, ".ico"):
+		w.Header().Set("Content-Type", "image/x-icon")
+	}
+	if strings.HasPrefix(clean, "assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)

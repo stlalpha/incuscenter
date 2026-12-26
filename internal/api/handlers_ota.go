@@ -21,7 +21,17 @@ import (
 
 // --- Feature 6: 1-Click Self-Update (OTA) with SHA-256 Verification & Rollback ---
 
-const otaGitHubRepo = "Priyantha/incuscenter"
+func otaDisabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("INCUSCENTER_DISABLE_OTA")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func otaGitHubRepo() string {
+	if v := strings.TrimSpace(os.Getenv("INCUSCENTER_OTA_REPO")); v != "" {
+		return v
+	}
+	return "Priyantha/incuscenter"
+}
 
 var otaSemverRe = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
 
@@ -63,8 +73,9 @@ func (s *Server) handleOTAStatus(w http.ResponseWriter, r *http.Request) {
 	_, bakErr := os.Stat(bakPath)
 	canRollback := bakErr == nil
 
+	disabled := otaDisabled()
 	writable := false
-	if exePath != "" {
+	if !disabled && exePath != "" {
 		dir := filepath.Dir(exePath)
 		testFile := filepath.Join(dir, fmt.Sprintf(".incuscenter-ota-probe-%d", time.Now().UnixNano()))
 		if f, err := os.OpenFile(testFile, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600); err == nil {
@@ -74,21 +85,31 @@ func (s *Server) handleOTAStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	installerCmd := ""
+	if !disabled {
+		installerCmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/%s/main/scripts/install.sh | sudo sh", otaGitHubRepo())
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"current_version": BuildVersion,
-		"os":              runtime.GOOS,
-		"arch":            runtime.GOARCH,
-		"asset_name":      expectedOTAAssetName(runtime.GOOS, runtime.GOARCH),
-		"executable_path": exePath,
-		"writable":        writable,
-		"can_rollback":    canRollback,
+		"current_version":      BuildVersion,
+		"os":                   runtime.GOOS,
+		"arch":                 runtime.GOARCH,
+		"asset_name":           expectedOTAAssetName(runtime.GOOS, runtime.GOARCH),
+		"executable_path":      exePath,
+		"disabled":             disabled,
+		"writable":             writable,
+		"can_rollback":         canRollback,
 		"rollback_path":        bakPath,
-		"installer_cmd":        "curl -fsSL https://raw.githubusercontent.com/Priyantha/incuscenter/main/scripts/install.sh | sudo sh",
+		"installer_cmd":        installerCmd,
 		"checksum_trust_model": "SHA-256 verified against SHA256SUMS published in the same GitHub release (no separate signing key)",
 	})
 }
 
 func (s *Server) handleOTAApply(w http.ResponseWriter, r *http.Request) {
+	if otaDisabled() {
+		writeError(w, http.StatusForbidden, "OTA self-update is disabled by INCUSCENTER_DISABLE_OTA")
+		return
+	}
 	actor := auth.UserFromContext(r.Context())
 	var req struct {
 		Version string `json:"version"` // optional semver tag e.g. "v0.5.0-rc.1"; empty = latest
@@ -97,13 +118,14 @@ func (s *Server) handleOTAApply(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
 	client := &http.Client{Timeout: 60 * time.Second}
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", otaGitHubRepo)
+	repo := otaGitHubRepo()
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo)
 	if v := strings.TrimSpace(req.Version); v != "" {
 		if !otaSemverRe.MatchString(v) {
 			writeError(w, http.StatusBadRequest, "invalid version tag: must match vMAJOR.MINOR.PATCH (optional prerelease suffix)")
 			return
 		}
-		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", otaGitHubRepo, url.PathEscape(v))
+		apiURL = fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repo, url.PathEscape(v))
 	}
 	ghReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, apiURL, nil)
 	if err != nil {

@@ -656,10 +656,19 @@ func (s *Server) handleSaveAppSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdatePlannerCheck(w http.ResponseWriter, r *http.Request) {
-	repo := "Priyantha/incuscenter"
-	_ = s.db.QueryRowContext(r.Context(), `SELECT value FROM app_settings WHERE key = 'github_release_repo'`).Scan(&repo)
-	if strings.TrimSpace(repo) == "" {
-		repo = "Priyantha/incuscenter"
+	if otaDisabled() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"current_version":  BuildVersion,
+			"latest_version":   BuildVersion,
+			"update_available": false,
+			"ota_disabled":     true,
+		})
+		return
+	}
+	repo := otaGitHubRepo()
+	var configuredRepo string
+	if err := s.db.QueryRowContext(r.Context(), `SELECT value FROM app_settings WHERE key = 'github_release_repo'`).Scan(&configuredRepo); err == nil && strings.TrimSpace(configuredRepo) != "" {
+		repo = strings.TrimSpace(configuredRepo)
 	}
 	client := &http.Client{Timeout: 8 * time.Second}
 	req, _ := http.NewRequestWithContext(r.Context(), http.MethodGet, "https://api.github.com/repos/"+repo+"/releases/latest", nil)

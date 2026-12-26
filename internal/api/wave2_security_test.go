@@ -355,3 +355,38 @@ func TestWave2TOTPReplayAndDisableAndBackupDataDir(t *testing.T) {
 		t.Fatalf("expected backup target inside DataDir to be rejected")
 	}
 }
+
+func TestWave5OTADisableAndSecurityHeaders(t *testing.T) {
+	t.Setenv("INCUSCENTER_DISABLE_OTA", "true")
+	srv, authSvc, handler, cleanup := newTestAPIServer(t, "wave5_ota_csp")
+	defer cleanup()
+	srv.SetTrustedProxies("127.0.0.1/32")
+	ctx := context.Background()
+
+	admin, err := authSvc.CreateUser(ctx, "w5-admin", "Admin", "AdminPass123!", auth.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := authSvc.IssueSession(ctx, admin, "127.0.0.1", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// OTA apply must be blocked when INCUSCENTER_DISABLE_OTA=true.
+	reqOTA := httptest.NewRequest(http.MethodPost, "/api/v1/ops/ota/apply", strings.NewReader(`{}`))
+	reqOTA.RemoteAddr = "127.0.0.1:12345"
+	reqOTA.Header.Set("X-Forwarded-Proto", "https")
+	reqOTA.Header.Set("Content-Type", "application/json")
+	reqOTA.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tok})
+	rrOTA := httptest.NewRecorder()
+	handler.ServeHTTP(rrOTA, reqOTA)
+	if rrOTA.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when OTA is disabled, got %d (%s)", rrOTA.Code, rrOTA.Body.String())
+	}
+	if csp := rrOTA.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
+		t.Fatalf("expected Content-Security-Policy header, got %q", csp)
+	}
+	if hsts := rrOTA.Header().Get("Strict-Transport-Security"); !strings.Contains(hsts, "max-age=") {
+		t.Fatalf("expected Strict-Transport-Security on HTTPS proxy request, got %q", hsts)
+	}
+}
