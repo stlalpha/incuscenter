@@ -79,21 +79,31 @@ func (s *Server) verifyUserTOTPOrRecovery(ctx context.Context, userID int64, cod
 	var encSecret string
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(totp_secret_enc, '') FROM users WHERE id = ? AND totp_enabled = 1`, userID).Scan(&encSecret); err == nil && encSecret != "" {
 		if secret, err := s.vault.Decrypt(encSecret); err == nil {
-			if auth.VerifyTOTPCode(string(secret), code, time.Now().UTC()) {
-				return true, false
+			if step, ok := auth.VerifyTOTPCodeStep(string(secret), code, time.Now().UTC()); ok {
+				// Atomic step advancement prevents replay within the 90s clock-skew window and concurrent races.
+				res, uErr := s.db.ExecContext(ctx,
+					`UPDATE users SET totp_last_step = ? WHERE id = ? AND COALESCE(totp_last_step, 0) < ?`,
+					step, userID, step,
+				)
+				if uErr == nil {
+					if n, _ := res.RowsAffected(); n == 1 {
+						return true, false
+					}
+				}
+				return false, false
 			}
 		}
 	}
-	// Try single-use recovery code.
+	// Try single-use recovery code atomically to prevent concurrent double-consumption.
 	hash := auth.HashRecoveryCode(code)
-	var recID int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id FROM user_recovery_codes WHERE user_id = ? AND code_hash = ? AND used_at IS NULL LIMIT 1`,
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE user_recovery_codes SET used_at = CURRENT_TIMESTAMP WHERE id = (SELECT id FROM user_recovery_codes WHERE user_id = ? AND code_hash = ? AND used_at IS NULL LIMIT 1) AND used_at IS NULL`,
 		userID, hash,
-	).Scan(&recID)
-	if err == nil && recID > 0 {
-		_, _ = s.db.ExecContext(ctx, `UPDATE user_recovery_codes SET used_at = CURRENT_TIMESTAMP WHERE id = ?`, recID)
-		return true, true
+	)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n == 1 {
+			return true, true
+		}
 	}
 	return false, false
 }
@@ -135,7 +145,7 @@ func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	totpThrottleID := "totp:" + user.Username
 	if locked, retryAfter := s.authSvc.CheckLoginThrottle(totpThrottleID, ip); locked {
 		_, _ = s.db.ExecContext(r.Context(), `DELETE FROM totp_challenges WHERE token_hash = ?`, tokenHash)
@@ -200,14 +210,14 @@ func (s *Server) handleLoginTOTP(w http.ResponseWriter, r *http.Request) {
 
 	s.authSvc.ResetLoginThrottle(totpThrottleID, ip)
 	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM totp_challenges WHERE token_hash = ?`, tokenHash)
-	token, _, err := s.authSvc.IssueSession(r.Context(), user, clientIP(r), r.UserAgent())
+	token, _, err := s.authSvc.IssueSession(r.Context(), user, s.clientIP(r), r.UserAgent())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.authSvc.SetSessionCookie(w, token)
 	s.authSvc.RecordAudit(r.Context(), user, "auth.login", "user", user.Username, "success", map[string]any{
-		"ip":            clientIP(r),
+		"ip":            s.clientIP(r),
 		"totp":          true,
 		"used_recovery": usedRecovery,
 	})
@@ -244,7 +254,7 @@ func (s *Server) handleTOTPEnrollStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	challengeToken, err := s.createTOTPChallenge(r.Context(), user.ID, "enroll", secret, clientIP(r), 10*time.Minute)
+	challengeToken, err := s.createTOTPChallenge(r.Context(), user.ID, "enroll", secret, s.clientIP(r), 10*time.Minute)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -326,17 +336,12 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.Code) != "" {
 		verified, _ = s.verifyUserTOTPOrRecovery(r.Context(), user.ID, req.Code)
 	}
-	if !verified && req.Password != "" {
-		if _, err := s.authSvc.VerifyCredentials(r.Context(), user.Username, req.Password); err == nil {
-			verified = true
-		}
-	}
 	if !verified {
-		writeError(w, http.StatusUnauthorized, "valid 2FA code or current password required")
+		writeError(w, http.StatusUnauthorized, "valid 2FA or recovery code required to disable 2FA")
 		return
 	}
 	_, _ = s.db.ExecContext(r.Context(),
-		`UPDATE users SET totp_enabled = 0, totp_secret_enc = '', totp_enrolled_at = NULL WHERE id = ?`, user.ID,
+		`UPDATE users SET totp_enabled = 0, totp_secret_enc = '', totp_enrolled_at = NULL, totp_last_step = 0 WHERE id = ?`, user.ID,
 	)
 	_, _ = s.db.ExecContext(r.Context(), `DELETE FROM user_recovery_codes WHERE user_id = ?`, user.ID)
 	s.authSvc.RecordAudit(r.Context(), user, "auth.totp.disable", "user", user.Username, "success", nil)

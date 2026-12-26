@@ -10,8 +10,9 @@ import (
 )
 
 func TestVGAWSUpgraderNegotiatesBinarySubprotocolAndAllowsPlainControl(t *testing.T) {
+	upgrader := newVGAWSUpgrader(func(_ *http.Request) bool { return true })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := vgaWSUpgrader.Upgrade(w, r, nil)
+		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			t.Errorf("upgrade failed: %v", err)
 			return

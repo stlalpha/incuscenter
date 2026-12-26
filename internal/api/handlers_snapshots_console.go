@@ -217,24 +217,27 @@ func (s *Server) handleDeleteSnapshot(w http.ResponseWriter, r *http.Request) {
 
 // --- Interactive WebSocket Terminal Bridge (GS02, BE03, ID07) ---
 
-var wsUpgrader = websocket.Upgrader{
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
-	CheckOrigin: func(r *http.Request) bool {
-		// Auth is enforced via HttpOnly session cookie (SameSite=Lax) before upgrade.
-		return true
-	},
+func (s *Server) wsUpgrader() websocket.Upgrader {
+	return websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin:     s.checkWSOrigin,
+	}
 }
 
-// vgaWSUpgrader negotiates the "binary" subprotocol requested by spice-html5 / spice-client
+// newVGAWSUpgrader negotiates the "binary" subprotocol requested by spice-html5 / spice-client
 // while still allowing plain WebSocket upgrades for the Incus VGA control channel.
-var vgaWSUpgrader = websocket.Upgrader{
-	ReadBufferSize:  65536,
-	WriteBufferSize: 65536,
-	Subprotocols:    []string{"binary"},
-	CheckOrigin: func(r *http.Request) bool {
-		return true
-	},
+func newVGAWSUpgrader(checkOrigin func(r *http.Request) bool) websocket.Upgrader {
+	return websocket.Upgrader{
+		ReadBufferSize:  65536,
+		WriteBufferSize: 65536,
+		Subprotocols:    []string{"binary"},
+		CheckOrigin:     checkOrigin,
+	}
+}
+
+func (s *Server) vgaWSUpgrader() websocket.Upgrader {
+	return newVGAWSUpgrader(s.checkWSOrigin)
 }
 
 func (s *Server) handleInstanceExecWS(w http.ResponseWriter, r *http.Request) {
@@ -255,7 +258,8 @@ func (s *Server) handleInstanceExecWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientWS, err := wsUpgrader.Upgrade(w, r, nil)
+	upgrader := s.wsUpgrader()
+	clientWS, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}

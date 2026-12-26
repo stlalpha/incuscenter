@@ -137,6 +137,9 @@ func main() {
 	sysBackupMgr := sysbackup.NewManager(sqlDB, vault)
 
 	apiSrv := api.NewServer(sqlDB, vault, authSvc, col, alertEval, replSched, sysBackupMgr, cfg.StaticDevOrigin, web.DistFS())
+	apiSrv.SetPublicOrigin(cfg.PublicOrigin)
+	apiSrv.SetDataDir(cfg.DataDir)
+	apiSrv.SetTrustedProxies(cfg.TrustedProxies)
 	apiSrv.SetControlSlot(slot)
 	apiSrv.SetHACoordinator(haCoord)
 

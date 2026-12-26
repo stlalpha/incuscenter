@@ -277,10 +277,14 @@ func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 }
 
 // UpdateUser updates role, active flag, display name, and optionally password.
+// Any password reset, role change, or deactivation immediately revokes existing sessions.
 func (s *Service) UpdateUser(ctx context.Context, id int64, displayName string, role Role, isActive bool, newPassword string) (*User, error) {
 	if !ValidRole(role) {
 		return nil, fmt.Errorf("invalid role %q", role)
 	}
+	var prevRole string
+	_ = s.db.QueryRowContext(ctx, `SELECT role FROM users WHERE id = ?`, id).Scan(&prevRole)
+
 	activeInt := 0
 	if isActive {
 		activeInt = 1
@@ -306,7 +310,7 @@ func (s *Service) UpdateUser(ctx context.Context, id int64, displayName string, 
 			return nil, err
 		}
 	}
-	if !isActive {
+	if !isActive || newPassword != "" || (prevRole != "" && Role(prevRole) != role) {
 		_, _ = s.db.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id)
 	}
 	return s.GetUser(ctx, id)
@@ -963,16 +967,16 @@ func (s *Service) ValidateAPIToken(ctx context.Context, rawToken string) (*User,
 	}
 	hashBytes := sha256.Sum256([]byte(rawToken))
 	hash := hex.EncodeToString(hashBytes[:])
-	var tokID, tokRole string
+	var tokID, tokRole, userRole string
 	var exp sql.NullTime
 	var u User
 	var activeInt int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT t.id, t.role, t.expires_at, u.id, u.username, u.display_name, u.is_active
+		SELECT t.id, t.role, t.expires_at, u.id, u.username, u.display_name, u.role, u.is_active
 		FROM api_tokens t
 		JOIN users u ON u.id = t.user_id
 		WHERE t.token_hash = ?
-	`, hash).Scan(&tokID, &tokRole, &exp, &u.ID, &u.Username, &u.DisplayName, &activeInt)
+	`, hash).Scan(&tokID, &tokRole, &exp, &u.ID, &u.Username, &u.DisplayName, &userRole, &activeInt)
 	if err != nil {
 		return nil, "", errors.New("invalid token")
 	}
@@ -982,7 +986,13 @@ func (s *Service) ValidateAPIToken(ctx context.Context, rawToken string) (*User,
 	if exp.Valid && time.Now().UTC().After(exp.Time) {
 		return nil, "", errors.New("token expired")
 	}
-	u.Role = Role(tokRole)
+	// Clamp token role to the owner's current role so demoted users never retain stale admin tokens.
+	effectiveRole := Role(tokRole)
+	ownerRole := Role(userRole)
+	if RoleLevel(ownerRole) < RoleLevel(effectiveRole) {
+		effectiveRole = ownerRole
+	}
+	u.Role = effectiveRole
 	u.IsActive = true
 	_, _ = s.db.ExecContext(ctx, `UPDATE api_tokens SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?`, tokID)
 	return &u, "token:" + tokID, nil
@@ -998,6 +1008,24 @@ func (s *Service) ListAPITokens(ctx context.Context) ([]APITokenInfo, error) {
 		return nil, err
 	}
 	defer rows.Close()
+	return scanAPITokenRows(rows)
+}
+
+func (s *Service) ListAPITokensForUser(ctx context.Context, userID int64) ([]APITokenInfo, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT t.id, t.user_id, u.username, t.name, t.role, t.token_prefix, t.expires_at, t.last_used_at, t.created_at
+		FROM api_tokens t JOIN users u ON u.id = t.user_id
+		WHERE t.user_id = ?
+		ORDER BY t.created_at DESC
+	`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanAPITokenRows(rows)
+}
+
+func scanAPITokenRows(rows *sql.Rows) ([]APITokenInfo, error) {
 	out := []APITokenInfo{}
 	for rows.Next() {
 		var ti APITokenInfo
@@ -1015,6 +1043,13 @@ func (s *Service) ListAPITokens(ctx context.Context) ([]APITokenInfo, error) {
 		}
 	}
 	return out, nil
+}
+
+// GetAPITokenOwner returns the owner user_id for the given token ID, or sql.ErrNoRows if not found.
+func (s *Service) GetAPITokenOwner(ctx context.Context, id string) (int64, error) {
+	var ownerID int64
+	err := s.db.QueryRowContext(ctx, `SELECT user_id FROM api_tokens WHERE id = ?`, id).Scan(&ownerID)
+	return ownerID, err
 }
 
 func (s *Service) RevokeAPIToken(ctx context.Context, id string) error {

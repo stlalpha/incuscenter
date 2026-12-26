@@ -270,7 +270,8 @@ func (s *Server) handleInstanceSerialConsoleWS(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	clientWS, err := wsUpgrader.Upgrade(w, r, nil)
+	upgrader := s.wsUpgrader()
+	clientWS, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -353,6 +354,11 @@ func (s *Server) handleCreateVGASession(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	var uid int64
+	if actor != nil {
+		uid = actor.ID
+	}
+	s.registerVGAOp(opID, hostID, project, name, uid)
 	s.authSvc.RecordAudit(r.Context(), actor, "instance.console.vga", "instance", hostID+"/"+project+"/"+name, "success", map[string]any{"operation_id": opID})
 	writeJSON(w, http.StatusOK, map[string]string{
 		"operation_id":   opID,
@@ -361,20 +367,61 @@ func (s *Server) handleCreateVGASession(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// operationMatchesInstance checks whether an Incus operation's resource list references instanceName.
+func operationMatchesInstance(op *incus.Operation, instanceName string) bool {
+	if op == nil || instanceName == "" {
+		return false
+	}
+	for _, key := range []string{"instances", "containers", "virtual-machines"} {
+		for _, resPath := range op.Resources[key] {
+			clean := strings.SplitN(resPath, "?", 2)[0]
+			if strings.HasSuffix(clean, "/"+instanceName) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // handleVGAChannelWS proxies a single binary SPICE WebSocket channel to an active Incus VGA operation (GS03).
 func (s *Server) handleVGAChannelWS(w http.ResponseWriter, r *http.Request) {
+	actor := auth.UserFromContext(r.Context())
 	hostID := r.PathValue("id")
+	name := r.PathValue("name")
+	project := r.URL.Query().Get("project")
+	if project == "" {
+		project = "default"
+	}
 	opID := strings.TrimSpace(r.URL.Query().Get("op"))
 	secret := strings.TrimSpace(r.URL.Query().Get("secret"))
 	if opID == "" || secret == "" {
 		writeError(w, http.StatusBadRequest, "op and secret query parameters are required")
 		return
 	}
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		writeError(w, http.StatusForbidden, "insufficient permissions for this host/project")
+		return
+	}
 	hc := s.getHTTPConnector(w, r, hostID)
 	if hc == nil {
 		return
 	}
-	clientWS, err := vgaWSUpgrader.Upgrade(w, r, nil)
+	// Verify op belongs to (hostID, name) so a caller cannot attach to another instance's operation.
+	if owner, ok := s.lookupVGAOp(opID); ok {
+		if owner.hostID != hostID || owner.instance != name {
+			writeError(w, http.StatusForbidden, "VGA operation does not belong to this instance")
+			return
+		}
+	} else {
+		op, opErr := hc.GetOperation(r.Context(), opID)
+		if opErr != nil || op == nil || !operationMatchesInstance(op, name) {
+			writeError(w, http.StatusForbidden, "VGA operation not found or does not belong to this instance")
+			return
+		}
+	}
+
+	upgrader := s.vgaWSUpgrader()
+	clientWS, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}

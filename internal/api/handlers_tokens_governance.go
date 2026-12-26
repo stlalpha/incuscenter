@@ -26,7 +26,16 @@ import (
 // --- ID10: Scoped Personal / Machine API Tokens (Bearer) ---
 
 func (s *Server) handleListAPITokens(w http.ResponseWriter, r *http.Request) {
-	tokens, err := s.authSvc.ListAPITokens(r.Context())
+	actor := auth.UserFromContext(r.Context())
+	var (
+		tokens []auth.APITokenInfo
+		err    error
+	)
+	if actor != nil && actor.Role == auth.RoleAdmin {
+		tokens, err = s.authSvc.ListAPITokens(r.Context())
+	} else if actor != nil {
+		tokens, err = s.authSvc.ListAPITokensForUser(r.Context(), actor.ID)
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -57,6 +66,19 @@ func (s *Server) handleCreateAPIToken(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRevokeAPIToken(w http.ResponseWriter, r *http.Request) {
 	actor := auth.UserFromContext(r.Context())
 	id := r.PathValue("id")
+	ownerID, err := s.authSvc.GetAPITokenOwner(r.Context(), id)
+	if err == sql.ErrNoRows {
+		writeError(w, http.StatusNotFound, "API token not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if actor == nil || (actor.Role != auth.RoleAdmin && ownerID != actor.ID) {
+		writeError(w, http.StatusForbidden, "only token owner or admin may revoke this API token")
+		return
+	}
 	if err := s.authSvc.RevokeAPIToken(r.Context(), id); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -187,7 +209,8 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	client := &http.Client{
-		Timeout: 8 * time.Second,
+		Timeout:   8 * time.Second,
+		Transport: outbound.NewSafeTransport(nil),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 3 {
 				return fmt.Errorf("too many redirects")

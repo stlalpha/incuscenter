@@ -1297,7 +1297,7 @@ func (s *Server) handleAcceptInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = s.db.ExecContext(r.Context(), `UPDATE tenant_invitations SET accepted_at = CURRENT_TIMESTAMP WHERE id = ?`, invID)
-	tok, _, err := s.authSvc.IssueSession(r.Context(), user, clientIP(r), r.UserAgent())
+	tok, _, err := s.authSvc.IssueSession(r.Context(), user, s.clientIP(r), r.UserAgent())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

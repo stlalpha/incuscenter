@@ -299,6 +299,10 @@ func (s *Server) handleExportInstanceIaC(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	actor := auth.UserFromContext(r.Context())
+	if !s.authSvc.HasObjectRole(r.Context(), actor, hostID, project, auth.RoleOperator) {
+		sanitizeInstanceSensitiveConfig(inst)
+	}
 
 	tfName := strings.ReplaceAll(strings.ReplaceAll(inst.Name, "-", "_"), ".", "_")
 	var hcl strings.Builder

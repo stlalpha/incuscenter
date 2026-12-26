@@ -75,24 +75,33 @@ func GenerateTOTPCode(secret string, at time.Time) (string, error) {
 	return fmt.Sprintf("%06d", otp), nil
 }
 
-// VerifyTOTPCode validates a 6-digit TOTP code allowing +-1 time step (30s) for clock skew.
-func VerifyTOTPCode(secret, code string, now time.Time) bool {
+// VerifyTOTPCodeStep validates a 6-digit TOTP code allowing +-1 time step (30s) for clock skew
+// and returns the matched 30-second step counter for replay prevention.
+func VerifyTOTPCodeStep(secret, code string, now time.Time) (int64, bool) {
 	code = strings.ReplaceAll(strings.TrimSpace(code), " ", "")
 	code = strings.ReplaceAll(code, "-", "")
 	if len(code) != TOTPDigits {
-		return false
+		return 0, false
 	}
+	baseStep := now.UTC().Unix() / TOTPPeriodSeconds
 	for _, delta := range []int64{-1, 0, 1} {
-		t := now.UTC().Add(time.Duration(delta*TOTPPeriodSeconds) * time.Second)
+		step := baseStep + delta
+		t := time.Unix(step*TOTPPeriodSeconds, 0).UTC()
 		expected, err := GenerateTOTPCode(secret, t)
 		if err != nil {
-			return false
+			return 0, false
 		}
 		if subtle.ConstantTimeCompare([]byte(code), []byte(expected)) == 1 {
-			return true
+			return step, true
 		}
 	}
-	return false
+	return 0, false
+}
+
+// VerifyTOTPCode validates a 6-digit TOTP code allowing +-1 time step (30s) for clock skew.
+func VerifyTOTPCode(secret, code string, now time.Time) bool {
+	_, ok := VerifyTOTPCodeStep(secret, code, now)
+	return ok
 }
 
 // GenerateRecoveryCodes creates N human-readable single-use recovery codes (format XXXX-XXXX)

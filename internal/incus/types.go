@@ -383,16 +383,17 @@ type Profile struct {
 
 // Operation represents an Incus asynchronous operation (OB01, AU06).
 type Operation struct {
-	ID          string          `json:"id"`
-	Class       string          `json:"class"`
-	Description string          `json:"description"`
-	Status      string          `json:"status"`
-	StatusCode  int             `json:"status_code"`
-	MayCancel   bool            `json:"may_cancel"`
-	Err         string          `json:"err"`
-	Metadata    json.RawMessage `json:"metadata,omitempty"`
-	CreatedAt   time.Time       `json:"created_at"`
-	UpdatedAt   time.Time       `json:"updated_at"`
+	ID          string              `json:"id"`
+	Class       string              `json:"class"`
+	Description string              `json:"description"`
+	Status      string              `json:"status"`
+	StatusCode  int                 `json:"status_code"`
+	MayCancel   bool                `json:"may_cancel"`
+	Err         string              `json:"err"`
+	Resources   map[string][]string `json:"resources,omitempty"`
+	Metadata    json.RawMessage     `json:"metadata,omitempty"`
+	CreatedAt   time.Time           `json:"created_at"`
+	UpdatedAt   time.Time           `json:"updated_at"`
 }
 
 // InstanceConfigPatch updates selected configuration keys and devices on an instance with ETag protection (AU05, HW05, HW06).

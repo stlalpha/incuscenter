@@ -585,7 +585,7 @@ type offHostBackupRun struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-func validateOffHostDirPath(p string) error {
+func validateOffHostDirPath(p string, blockedExtra ...string) error {
 	p = strings.TrimSpace(p)
 	if p == "" || !filepath.IsAbs(p) {
 		return fmt.Errorf("target_path must be an absolute directory path")
@@ -594,9 +594,20 @@ func validateOffHostDirPath(p string) error {
 		return fmt.Errorf("target_path must not contain '..'")
 	}
 	clean := filepath.ToSlash(filepath.Clean(p))
-	for _, blocked := range []string{"/etc", "/proc", "/sys", "/dev", "/bin", "/sbin", "/usr", "/boot", "/lib", "/root"} {
+	blockedDirs := []string{"/etc", "/proc", "/sys", "/dev", "/bin", "/sbin", "/usr", "/boot", "/lib", "/root"}
+	for _, ex := range blockedExtra {
+		if ex = strings.TrimSpace(ex); ex != "" {
+			if abs, err := filepath.Abs(ex); err == nil {
+				blockedDirs = append(blockedDirs, filepath.ToSlash(filepath.Clean(abs)))
+				if real, rErr := filepath.EvalSymlinks(abs); rErr == nil {
+					blockedDirs = append(blockedDirs, filepath.ToSlash(filepath.Clean(real)))
+				}
+			}
+		}
+	}
+	for _, blocked := range blockedDirs {
 		if clean == blocked || strings.HasPrefix(clean, blocked+"/") {
-			return fmt.Errorf("target_path %q is inside a protected system directory", p)
+			return fmt.Errorf("target_path %q is inside a protected system or control-plane data directory", p)
 		}
 	}
 	return nil
@@ -604,9 +615,9 @@ func validateOffHostDirPath(p string) error {
 
 // resolveAndValidateOffHostDir resolves symlinks on the nearest existing ancestor BEFORE
 // creating any directory so a symlinked parent (e.g. /data -> /etc) can never cause MkdirAll
-// to create directories inside protected system paths.
-func resolveAndValidateOffHostDir(rawPath string) (string, error) {
-	if err := validateOffHostDirPath(rawPath); err != nil {
+// to create directories inside protected system paths or the control-plane DataDir.
+func resolveAndValidateOffHostDir(rawPath string, blockedExtra ...string) (string, error) {
+	if err := validateOffHostDirPath(rawPath, blockedExtra...); err != nil {
 		return "", err
 	}
 	clean := filepath.Clean(strings.TrimSpace(rawPath))
@@ -632,7 +643,7 @@ func resolveAndValidateOffHostDir(rawPath string) (string, error) {
 	for _, part := range missingParts {
 		candidate = filepath.Join(candidate, part)
 	}
-	if err := validateOffHostDirPath(candidate); err != nil {
+	if err := validateOffHostDirPath(candidate, blockedExtra...); err != nil {
 		return "", fmt.Errorf("resolved symlink target rejected: %w", err)
 	}
 	return candidate, nil
@@ -761,7 +772,7 @@ func (s *Server) handleCreateOffHostBackupPolicy(w http.ResponseWriter, r *http.
 	}
 	switch req.TargetType {
 	case "local_dir", "nfs_path":
-		if err := validateOffHostDirPath(req.TargetPath); err != nil {
+		if err := validateOffHostDirPath(req.TargetPath, s.dataDir); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -856,7 +867,7 @@ func (s *Server) executeOffHostBackupPolicy(ctx context.Context, actor *auth.Use
 	if p.TargetType == "s3_compatible" {
 		return http.StatusNotImplemented, nil, fmt.Errorf("s3_compatible direct SigV4 upload is not configured yet; mount the target via nfs_path or local_dir")
 	}
-	candidateDir, err := resolveAndValidateOffHostDir(p.TargetPath)
+	candidateDir, err := resolveAndValidateOffHostDir(p.TargetPath, s.dataDir)
 	if err != nil {
 		return http.StatusBadRequest, nil, err
 	}
@@ -867,7 +878,7 @@ func (s *Server) executeOffHostBackupPolicy(ctx context.Context, actor *auth.Use
 	if err != nil {
 		return http.StatusBadRequest, nil, fmt.Errorf("resolve target directory symlinks: %w", err)
 	}
-	if err := validateOffHostDirPath(resolvedDir); err != nil {
+	if err := validateOffHostDirPath(resolvedDir, s.dataDir); err != nil {
 		return http.StatusBadRequest, nil, fmt.Errorf("resolved symlink target rejected: %w", err)
 	}
 	conn, _, err := s.collector.GetConnector(ctx, p.HostID)

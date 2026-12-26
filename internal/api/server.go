@@ -11,9 +11,11 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"incuscenter/internal/alerts"
@@ -30,25 +32,38 @@ import (
 	"incuscenter/internal/sysbackup"
 )
 
+type vgaOpOwnership struct {
+	hostID    string
+	project   string
+	instance  string
+	userID    int64
+	expiresAt time.Time
+}
+
 // Server wires HTTP routes for the REST API and embedded frontend.
 type Server struct {
-	db            *sql.DB
-	vault         *crypto.Vault
-	authSvc       *auth.Service
-	collector     *collector.Manager
-	tasks         *TaskStore
-	ociClient     *oci.Client
-	alertEval     *alerts.Evaluator
-	repl          *migrate.ReplicationScheduler
-	sysBackup     *sysbackup.Manager
-	notif         *notifications.Engine
-	billing       *billing.Engine
-	fed           *federation.Engine
-	haCoord       *ha.Coordinator
-	controlSlot   *ha.Slot
-	oidcTransport http.RoundTripper
-	devOrigin     string
-	staticFS      fs.FS
+	db             *sql.DB
+	vault          *crypto.Vault
+	authSvc        *auth.Service
+	collector      *collector.Manager
+	tasks          *TaskStore
+	ociClient      *oci.Client
+	alertEval      *alerts.Evaluator
+	repl           *migrate.ReplicationScheduler
+	sysBackup      *sysbackup.Manager
+	notif          *notifications.Engine
+	billing        *billing.Engine
+	fed            *federation.Engine
+	haCoord        *ha.Coordinator
+	controlSlot    *ha.Slot
+	oidcTransport  http.RoundTripper
+	devOrigin      string
+	publicOrigin   string
+	dataDir        string
+	trustedProxies []*net.IPNet
+	vgaOpsMu       sync.Mutex
+	vgaOps         map[string]vgaOpOwnership
+	staticFS       fs.FS
 }
 
 // NewServer constructs an API Server.
@@ -66,9 +81,97 @@ func NewServer(db *sql.DB, vault *crypto.Vault, authSvc *auth.Service, col *coll
 		notif:     notifications.NewEngine(db, vault),
 		billing:   billing.NewEngine(db),
 		fed:       federation.NewEngine(db, vault),
-		devOrigin: devOrigin,
+		devOrigin: strings.TrimRight(strings.TrimSpace(devOrigin), "/"),
+		vgaOps:    make(map[string]vgaOpOwnership),
 		staticFS:  staticFS,
 	}
+}
+
+// SetPublicOrigin configures an explicit public origin (e.g. https://incus.lan:8444) trusted for CSRF and WebSocket Origin checks.
+func (s *Server) SetPublicOrigin(origin string) {
+	s.publicOrigin = strings.TrimRight(strings.TrimSpace(origin), "/")
+}
+
+// SetDataDir records the server's data directory so off-host backup policies cannot write into it.
+func (s *Server) SetDataDir(dir string) {
+	s.dataDir = strings.TrimSpace(dir)
+}
+
+// SetTrustedProxies configures comma-separated CIDRs or IPs whose X-Forwarded-For / X-Forwarded-Proto headers are trusted.
+func (s *Server) SetTrustedProxies(raw string) {
+	s.trustedProxies = parseTrustedProxies(raw)
+}
+
+func parseTrustedProxies(raw string) []*net.IPNet {
+	var nets []*net.IPNet
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if strings.Contains(part, "/") {
+			if _, ipNet, err := net.ParseCIDR(part); err == nil {
+				nets = append(nets, ipNet)
+			}
+			continue
+		}
+		if ip := net.ParseIP(part); ip != nil {
+			bits := 128
+			if v4 := ip.To4(); v4 != nil {
+				ip = v4
+				bits = 32
+			}
+			nets = append(nets, &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)})
+		}
+	}
+	return nets
+}
+
+func (s *Server) isTrustedProxy(ip net.IP) bool {
+	if ip == nil || len(s.trustedProxies) == 0 {
+		return false
+	}
+	for _, n := range s.trustedProxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) registerVGAOp(opID, hostID, project, instance string, userID int64) {
+	if opID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	s.vgaOpsMu.Lock()
+	defer s.vgaOpsMu.Unlock()
+	if s.vgaOps == nil {
+		s.vgaOps = make(map[string]vgaOpOwnership)
+	}
+	for k, v := range s.vgaOps {
+		if now.After(v.expiresAt) {
+			delete(s.vgaOps, k)
+		}
+	}
+	s.vgaOps[opID] = vgaOpOwnership{
+		hostID:    hostID,
+		project:   project,
+		instance:  instance,
+		userID:    userID,
+		expiresAt: now.Add(2 * time.Hour),
+	}
+}
+
+func (s *Server) lookupVGAOp(opID string) (vgaOpOwnership, bool) {
+	s.vgaOpsMu.Lock()
+	defer s.vgaOpsMu.Unlock()
+	v, ok := s.vgaOps[opID]
+	if !ok || time.Now().UTC().After(v.expiresAt) {
+		delete(s.vgaOps, opID)
+		return vgaOpOwnership{}, false
+	}
+	return v, true
 }
 
 // NotifEngine returns the notification engine for background worker startup and alert hooks.
@@ -541,22 +644,160 @@ func (s *Server) Handler() http.Handler {
 	return s.withMiddleware(mux)
 }
 
+func (s *Server) requestScheme(r *http.Request) string {
+	peerIP := net.ParseIP(clientIP(r))
+	if s.isTrustedProxy(peerIP) {
+		if proto := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Proto"), ",")[0])); proto == "https" || proto == "http" {
+			return proto
+		}
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
+}
+
+func (s *Server) requestHost(r *http.Request) string {
+	peerIP := net.ParseIP(clientIP(r))
+	if s.isTrustedProxy(peerIP) {
+		if fh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); fh != "" {
+			return fh
+		}
+	}
+	return r.Host
+}
+
+func normalizeOrigin(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Host)
+	if scheme == "http" {
+		host = strings.TrimSuffix(host, ":80")
+	} else if scheme == "https" {
+		host = strings.TrimSuffix(host, ":443")
+	}
+	return scheme + "://" + host, true
+}
+
+func (s *Server) isAllowedOrigin(r *http.Request, rawOrigin string) bool {
+	got, ok := normalizeOrigin(rawOrigin)
+	if !ok {
+		return false
+	}
+	if s.devOrigin != "" {
+		if devNorm, ok := normalizeOrigin(s.devOrigin); ok && got == devNorm {
+			return true
+		}
+	}
+	if s.publicOrigin != "" {
+		if pubNorm, ok := normalizeOrigin(s.publicOrigin); ok && got == pubNorm {
+			return true
+		}
+	}
+	reqHost := strings.TrimSpace(s.requestHost(r))
+	if reqHost == "" {
+		return false
+	}
+	// Exact scheme+host+port match against effective request origin.
+	// Also accept matching host:port when behind a TLS-terminating reverse proxy where
+	// X-Forwarded-Proto was not forwarded and Origin is https:// with identical Host.
+	if expected, ok := normalizeOrigin(s.requestScheme(r) + "://" + reqHost); ok && got == expected {
+		return true
+	}
+	if r.TLS == nil && len(s.trustedProxies) == 0 && strings.HasPrefix(got, "https://") {
+		if expectedHTTPS, ok := normalizeOrigin("https://" + reqHost); ok && got == expectedHTTPS {
+			return true
+		}
+	}
+	return false
+}
+
+// checkWSOrigin enforces strict same-origin WebSocket upgrades to prevent Cross-Site WebSocket Hijacking.
+func (s *Server) checkWSOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if secSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); secSite != "" && secSite != "same-origin" && secSite != "none" {
+		if origin == "" || s.devOrigin == "" {
+			return false
+		}
+		if got, ok := normalizeOrigin(origin); ok {
+			if devNorm, dok := normalizeOrigin(s.devOrigin); dok && got == devNorm {
+				return true
+			}
+		}
+		return false
+	}
+	if origin == "" {
+		// Non-browser CLI/test clients omit Origin; browsers always send Origin on WS upgrades.
+		return true
+	}
+	return s.isAllowedOrigin(r, origin)
+}
+
+func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	// Bearer API tokens are not ambiently sent by browsers, so CSRF does not apply.
+	if authHdr := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(strings.ToLower(authHdr), "bearer ") {
+		return true
+	}
+	// Enforce CSRF checks on any cookie-authenticated mutation.
+	cookie, err := r.Cookie(auth.SessionCookieName)
+	if err != nil || cookie.Value == "" {
+		return true
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if secSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); secSite != "" && secSite != "same-origin" && secSite != "none" {
+		devMatch := false
+		if origin != "" && s.devOrigin != "" {
+			if got, ok := normalizeOrigin(origin); ok {
+				if devNorm, dok := normalizeOrigin(s.devOrigin); dok && got == devNorm {
+					devMatch = true
+				}
+			}
+		}
+		if !devMatch {
+			writeError(w, http.StatusForbidden, "cross-site request rejected")
+			return false
+		}
+	}
+	if origin != "" && !s.isAllowedOrigin(r, origin) {
+		writeError(w, http.StatusForbidden, "cross-origin request rejected")
+		return false
+	}
+	// Reject simple cross-origin form/text content-types unless explicitly marked with X-Requested-With.
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+	if (ct == "text/plain" || ct == "application/x-www-form-urlencoded") && strings.TrimSpace(r.Header.Get("X-Requested-With")) == "" {
+		writeError(w, http.StatusForbidden, "CSRF protection: X-Requested-With or application/json required")
+		return false
+	}
+	return true
+}
+
 func (s *Server) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Add("Vary", "Origin")
 
 		origin := r.Header.Get("Origin")
 		if origin != "" && s.devOrigin != "" && origin == s.devOrigin {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-Match")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, If-Match, X-Requested-With")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
+		}
+		if !s.checkCSRF(w, r) {
+			return
 		}
 		if r.Body != nil && !allowsLargeBody(r.URL.Path) {
 			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
@@ -689,7 +930,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_, token, _, err := s.authSvc.Authenticate(r.Context(), user.Username, req.Password, clientIP(r), r.UserAgent())
+	_, token, _, err := s.authSvc.Authenticate(r.Context(), user.Username, req.Password, s.clientIP(r), r.UserAgent())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -708,7 +949,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	ip := clientIP(r)
+	ip := s.clientIP(r)
 	if locked, retryAfter := s.authSvc.CheckLoginThrottle(req.Username, ip); locked {
 		s.authSvc.RecordAudit(r.Context(), nil, "auth.login.throttled", "user", req.Username, "throttled", map[string]string{"ip": ip})
 		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())+1))
@@ -724,7 +965,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	s.authSvc.ResetLoginThrottle(req.Username, ip)
 	if user.TOTPEnabled {
-		challenge, err := s.createTOTPChallenge(r.Context(), user.ID, "verify", "", clientIP(r), 5*time.Minute)
+		challenge, err := s.createTOTPChallenge(r.Context(), user.ID, "verify", "", ip, 5*time.Minute)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -741,7 +982,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		challenge, err := s.createTOTPChallenge(r.Context(), user.ID, "enroll", secret, clientIP(r), 10*time.Minute)
+		challenge, err := s.createTOTPChallenge(r.Context(), user.ID, "enroll", secret, ip, 10*time.Minute)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -754,13 +995,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	token, _, err := s.authSvc.IssueSession(r.Context(), user, clientIP(r), r.UserAgent())
+	token, _, err := s.authSvc.IssueSession(r.Context(), user, ip, r.UserAgent())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.authSvc.SetSessionCookie(w, token)
-	s.authSvc.RecordAudit(r.Context(), user, "auth.login", "user", user.Username, "success", map[string]string{"ip": clientIP(r)})
+	s.authSvc.RecordAudit(r.Context(), user, "auth.login", "user", user.Username, "success", map[string]string{"ip": ip})
 	writeJSON(w, http.StatusOK, map[string]any{"user": user})
 }
 
@@ -1069,8 +1310,50 @@ func (s *Server) handleInventory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	actor := auth.UserFromContext(r.Context())
+	// Deep-copy and redact sensitive instance config keys for users without operator access
+	// so collector's cached snapshots are never mutated and Viewers never see cloud-init/env secrets.
+	out := make([]collector.HostSnapshot, len(snaps))
+	for i, sn := range snaps {
+		snCopy := sn
+		if len(sn.Instances) > 0 {
+			insts := make([]incus.Instance, len(sn.Instances))
+			for j, inst := range sn.Instances {
+				instCopy := inst
+				proj := instCopy.Project
+				if proj == "" {
+					proj = "default"
+				}
+				if !s.authSvc.HasObjectRole(r.Context(), actor, sn.Host.ID, proj, auth.RoleOperator) {
+					if len(inst.Config) > 0 {
+						cfgCopy := make(map[string]string, len(inst.Config))
+						for k, v := range inst.Config {
+							cfgCopy[k] = v
+						}
+						instCopy.Config = cfgCopy
+					}
+					if len(inst.ExpandedConfig) > 0 {
+						ecCopy := make(map[string]string, len(inst.ExpandedConfig))
+						for k, v := range inst.ExpandedConfig {
+							ecCopy[k] = v
+						}
+						instCopy.ExpandedConfig = ecCopy
+					}
+					if len(inst.ConfigOrigins) > 0 {
+						origCopy := make([]incus.ConfigOrigin, len(inst.ConfigOrigins))
+						copy(origCopy, inst.ConfigOrigins)
+						instCopy.ConfigOrigins = origCopy
+					}
+					sanitizeInstanceSensitiveConfig(&instCopy)
+				}
+				insts[j] = instCopy
+			}
+			snCopy.Instances = insts
+		}
+		out[i] = snCopy
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"hosts":        snaps,
+		"hosts":        out,
 		"generated_at": time.Now().UTC(),
 	})
 }
@@ -1366,6 +1649,30 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// clientIP resolves the real client IP, honoring rightmost untrusted X-Forwarded-For
+// ONLY when the immediate peer IP matches INCUSCENTER_TRUSTED_PROXIES.
+func (s *Server) clientIP(r *http.Request) string {
+	peer := clientIP(r)
+	peerIP := net.ParseIP(peer)
+	if !s.isTrustedProxy(peerIP) {
+		return peer
+	}
+	xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
+	if xff == "" {
+		return peer
+	}
+	parts := strings.Split(xff, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		cand := strings.TrimSpace(parts[i])
+		if ip := net.ParseIP(cand); ip != nil {
+			if !s.isTrustedProxy(ip) {
+				return ip.String()
+			}
+		}
+	}
+	return peer
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

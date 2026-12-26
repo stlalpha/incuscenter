@@ -14,21 +14,23 @@ import (
 
 // Config holds server-wide runtime settings.
 type Config struct {
-	ListenAddr       string
-	DataDir          string
-	DBDriver         string
-	DBPath           string
-	DBDSN            string
-	MasterKey        []byte
-	SessionTTL       time.Duration
-	CookieSecure     bool
-	PollInterval     time.Duration
-	MetricRetention  time.Duration
-	EnableDemoSeed   bool
-	DemoOS           string
-	BootstrapAdmin   string
-	BootstrapPass    string
-	StaticDevOrigin  string
+	ListenAddr      string
+	DataDir         string
+	DBDriver        string
+	DBPath          string
+	DBDSN           string
+	MasterKey       []byte
+	SessionTTL      time.Duration
+	CookieSecure    bool
+	PollInterval    time.Duration
+	MetricRetention time.Duration
+	EnableDemoSeed  bool
+	DemoOS          string
+	BootstrapAdmin  string
+	BootstrapPass   string
+	StaticDevOrigin string
+	PublicOrigin    string
+	TrustedProxies  string
 }
 
 // Load reads configuration from environment variables with safe defaults.
@@ -47,6 +49,11 @@ func Load() (*Config, error) {
 	pollSec := getEnvInt("INCUSCENTER_POLL_INTERVAL_SEC", 15)
 	retentionDays := getEnvInt("INCUSCENTER_METRIC_RETENTION_DAYS", 7)
 
+	devOrigin := ""
+	if v, ok := os.LookupEnv("INCUSCENTER_DEV_CORS_ORIGIN"); ok {
+		devOrigin = strings.TrimRight(strings.TrimSpace(v), "/")
+	}
+
 	return &Config{
 		ListenAddr:      getEnv("INCUSCENTER_LISTEN", "127.0.0.1:8080"),
 		DataDir:         dataDir,
@@ -62,7 +69,9 @@ func Load() (*Config, error) {
 		DemoOS:          strings.ToLower(strings.TrimSpace(getEnv("INCUSCENTER_DEMO_OS", "ubuntu"))),
 		BootstrapAdmin:  getEnv("INCUSCENTER_BOOTSTRAP_ADMIN", ""),
 		BootstrapPass:   getEnv("INCUSCENTER_BOOTSTRAP_PASSWORD", ""),
-		StaticDevOrigin: getEnv("INCUSCENTER_DEV_CORS_ORIGIN", "http://localhost:5173"),
+		StaticDevOrigin: devOrigin,
+		PublicOrigin:    strings.TrimRight(strings.TrimSpace(os.Getenv("INCUSCENTER_PUBLIC_ORIGIN")), "/"),
+		TrustedProxies:  strings.TrimSpace(os.Getenv("INCUSCENTER_TRUSTED_PROXIES")),
 	}, nil
 }
 
