@@ -133,26 +133,37 @@ function isRfc6598CgnatIPv4(ip: string): boolean {
   return a === 100 && b >= 64 && b <= 127 && c >= 0 && c <= 255 && d >= 0 && d <= 255;
 }
 
+interface OverlayEvidence {
+  kind: 'tailscale' | 'overlay-iface' | 'cgnat';
+  hasCgnatAddress: boolean;
+}
+
 /**
  * Classify whether a workload participates in an overlay/mesh network:
- * - 'tailscale' only when an explicit tailscale* interface is observed on the instance
- * - 'cgnat' when an explicit wg/zt overlay interface or RFC 6598 100.64.0.0/10 address is observed
+ * - explicit `tailscale*` interface -> 'tailscale'
+ * - other explicit overlay interface (`wg*` / `zt*`) -> 'overlay-iface'
+ * - RFC 6598 100.64.0.0/10 address on an IP or proxy listener -> 'cgnat'
+ * Also tracks whether actual 100.64.0.0/10 address evidence exists so we never invent a CGNAT subnet from an interface name.
  */
-function classifyOverlayIngress(w: DiagramWorkload): 'tailscale' | 'cgnat' | null {
+function classifyOverlayIngress(w: DiagramWorkload): OverlayEvidence | null {
+  let hasCgnatAddress = w.allIPs.some(isRfc6598CgnatIPv4);
+  if (!hasCgnatAddress) {
+    for (const p of w.proxies) {
+      const match = p.listen.match(/(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/);
+      if (match && isRfc6598CgnatIPv4(match[1])) {
+        hasCgnatAddress = true;
+        break;
+      }
+    }
+  }
   if (w.overlayIfaces.some((i) => /^tailscale\d*$/i.test(i))) {
-    return 'tailscale';
+    return { kind: 'tailscale', hasCgnatAddress };
   }
   if (w.overlayIfaces.length > 0) {
-    return 'cgnat';
+    return { kind: 'overlay-iface', hasCgnatAddress };
   }
-  if (w.allIPs.some(isRfc6598CgnatIPv4)) {
-    return 'cgnat';
-  }
-  for (const p of w.proxies) {
-    const match = p.listen.match(/(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})/);
-    if (match && isRfc6598CgnatIPv4(match[1])) {
-      return 'cgnat';
-    }
+  if (hasCgnatAddress) {
+    return { kind: 'cgnat', hasCgnatAddress: true };
   }
   return null;
 }
@@ -717,9 +728,10 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
 
     // ---- Tier 0: External Uplinks & Ingress Gateways ----
     const hasOvn = fabrics.some((f) => f.kind === 'ovn');
-    const overlayKinds = allWorkloads.map(classifyOverlayIngress).filter(Boolean) as Array<'tailscale' | 'cgnat'>;
-    const hasOverlay = overlayKinds.length > 0;
-    const hasExplicitTailscale = overlayKinds.includes('tailscale');
+    const overlayEvidences = allWorkloads.map(classifyOverlayIngress).filter(Boolean) as OverlayEvidence[];
+    const hasOverlay = overlayEvidences.length > 0;
+    const hasExplicitTailscale = overlayEvidences.some((e) => e.kind === 'tailscale');
+    const hasCgnatEvidence = overlayEvidences.some((e) => e.hasCgnatAddress);
     const ingressDefs: Array<{ id: string; label: string; sub: string; accent: string }> = [
       { id: 'ing:lan', label: 'Physical LAN / VLAN Trunk', sub: 'Host uplinks, bridges & VLAN tags', accent: '#FF7A1A' },
     ];
@@ -727,10 +739,22 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
       ingressDefs.push({ id: 'ing:ovn', label: 'OVN Uplink Router', sub: 'Managed virtual overlay gateway', accent: '#22D3EE' });
     }
     if (hasOverlay) {
+      const overlayLabel = hasExplicitTailscale
+        ? 'Tailscale / Overlay Mesh'
+        : hasCgnatEvidence
+          ? 'Overlay / CGNAT Mesh'
+          : 'Overlay Mesh';
+      const overlaySub = hasExplicitTailscale
+        ? hasCgnatEvidence
+          ? 'tailscale interface · 100.64.0.0/10 ingress'
+          : 'Explicit tailscale overlay interface'
+        : hasCgnatEvidence
+          ? '100.64.0.0/10 · Inferred CGNAT overlay'
+          : 'Detected overlay tunnel interface';
       ingressDefs.push({
         id: 'ing:overlay',
-        label: hasExplicitTailscale ? 'Tailscale / Overlay Mesh' : 'Overlay / CGNAT Mesh',
-        sub: hasExplicitTailscale ? 'tailscale0 · 100.64.0.0/10 ingress' : '100.64.0.0/10 · Inferred CGNAT overlay',
+        label: overlayLabel,
+        sub: overlaySub,
         accent: '#38BDF8',
       });
     }
@@ -1118,8 +1142,8 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
     // ---- Auto-Detected Inter-Service Proxy Peer Links & Overlay/CGNAT Ingress ----
     for (const w of allWorkloads) {
       const srcId = `w:${w.key}`;
-      const overlayKind = classifyOverlayIngress(w);
-      if (overlayKind && hasOverlay) {
+      const overlayEv = classifyOverlayIngress(w);
+      if (overlayEv && hasOverlay) {
         outEdges.push({
           id: `e:overlay:${srcId}`,
           source: 'ing:overlay',
@@ -1128,7 +1152,7 @@ const InfraGraphInner: React.FC<InfraGraphCanvasProps> = ({
           type: 'bus',
           data: { laneDelta: -60, borderRadius: 18 },
           animated: true,
-          label: showEdgeLabels ? (overlayKind === 'tailscale' ? 'tailscale' : 'overlay') : undefined,
+          label: showEdgeLabels ? (overlayEv.kind === 'tailscale' ? 'tailscale' : 'overlay') : undefined,
           style: { stroke: '#38BDF8', strokeWidth: 1.8, strokeDasharray: '5 3' },
           labelStyle: { fill: '#38BDF8' },
           markerEnd: { type: MarkerType.ArrowClosed, color: '#38BDF8' },

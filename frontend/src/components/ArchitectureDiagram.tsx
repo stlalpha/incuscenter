@@ -390,7 +390,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [copiedMermaid, setCopiedMermaid] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ hostId: string; key: string; message: string } | null>(null);
 
   const canOperate = userRole === 'admin' || userRole === 'operator';
   const snapshot = snapshots.find((s) => s.host.id === selectedHostId) || snapshots[0];
@@ -398,10 +398,7 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
   const activeHostIdRef = React.useRef(currentHostId);
   activeHostIdRef.current = currentHostId;
   const metricsReqIdRef = React.useRef(0);
-
-  useEffect(() => {
-    setActionError(null);
-  }, [selectedKey, currentHostId]);
+  const metricsAppliedReqIdRef = React.useRef(0);
 
   const fetchMetrics = useCallback(async () => {
     const reqHostId = currentHostId;
@@ -409,7 +406,8 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
     const reqId = ++metricsReqIdRef.current;
     try {
       const res = await api.latestInstanceMetrics(reqHostId);
-      if (activeHostIdRef.current !== reqHostId || metricsReqIdRef.current !== reqId) return;
+      if (activeHostIdRef.current !== reqHostId || reqId < metricsAppliedReqIdRef.current) return;
+      metricsAppliedReqIdRef.current = reqId;
       const map: Record<string, LatestInstanceMetric> = {};
       for (const m of res.instances || []) {
         map[`${m.project}/${m.instance_name}`] = m;
@@ -831,14 +829,21 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
 
   const runAction = async (action: 'start' | 'stop' | 'restart') => {
     if (!snapshot || !selectedWorkload) return;
+    const reqHostId = snapshot.host.id;
+    const reqWorkloadKey = selectedWorkload.key;
+    const reqWorkloadName = selectedWorkload.inst.name;
     setActionBusy(true);
-    setActionError(null);
+    setActionError((prev) => (prev && prev.hostId === reqHostId && prev.key === reqWorkloadKey ? null : prev));
     try {
-      await api.instanceState(snapshot.host.id, selectedWorkload.inst.name, selectedWorkload.inst.project, action, false);
+      await api.instanceState(reqHostId, reqWorkloadName, selectedWorkload.inst.project, action, false);
       onRefresh();
       setTimeout(fetchMetrics, 1500);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : `Failed to ${action} ${selectedWorkload.inst.name}`);
+      setActionError({
+        hostId: reqHostId,
+        key: reqWorkloadKey,
+        message: err instanceof Error ? err.message : `Failed to ${action} ${reqWorkloadName}`,
+      });
     } finally {
       setActionBusy(false);
     }
@@ -1498,9 +1503,9 @@ export const ArchitectureDiagram: React.FC<ArchitectureDiagramProps> = ({
 
             {canOperate && (
               <div className="space-y-2 pt-2 border-t border-slate-700/60">
-                {actionError && (
+                {actionError && actionError.hostId === snapshot.host.id && actionError.key === selectedWorkload.key && (
                   <div className="px-2.5 py-1.5 rounded bg-red-500/15 border border-red-500/40 text-red-300 text-[11px] font-mono break-words">
-                    {actionError}
+                    {actionError.message}
                   </div>
                 )}
                 <div className="grid grid-cols-3 gap-1.5">

@@ -355,7 +355,7 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
   const [hoverInfo, setHoverInfo] = useState<HoverInfo | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ hostId: string; key: string; message: string } | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -370,10 +370,7 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
   const activeHostIdRef = useRef(currentHostId);
   activeHostIdRef.current = currentHostId;
   const metricsReqIdRef = useRef(0);
-
-  useEffect(() => {
-    setActionError(null);
-  }, [selectedKey, currentHostId]);
+  const metricsAppliedReqIdRef = useRef(0);
 
   // Poll bulk latest instance metrics every 8 seconds (scoped strictly to currentHostId)
   const fetchLiveMetrics = useCallback(async () => {
@@ -382,7 +379,8 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
     const reqId = ++metricsReqIdRef.current;
     try {
       const res = await api.latestInstanceMetrics(reqHostId);
-      if (activeHostIdRef.current !== reqHostId || metricsReqIdRef.current !== reqId) return;
+      if (activeHostIdRef.current !== reqHostId || reqId < metricsAppliedReqIdRef.current) return;
+      metricsAppliedReqIdRef.current = reqId;
       const map: Record<string, LatestInstanceMetric> = {};
       for (const m of res.instances || []) {
         map[`${m.project}/${m.instance_name}`] = m;
@@ -1298,14 +1296,21 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
 
   const runAction = async (action: 'start' | 'stop' | 'restart') => {
     if (!snapshot || !selectedWorkload) return;
+    const reqHostId = snapshot.host.id;
+    const reqWorkloadKey = selectedWorkload.key;
+    const reqWorkloadName = selectedWorkload.inst.name;
     setActionBusy(true);
-    setActionError(null);
+    setActionError((prev) => (prev && prev.hostId === reqHostId && prev.key === reqWorkloadKey ? null : prev));
     try {
-      await api.instanceState(snapshot.host.id, selectedWorkload.inst.name, selectedWorkload.inst.project, action, false);
+      await api.instanceState(reqHostId, reqWorkloadName, selectedWorkload.inst.project, action, false);
       onRefresh();
       setTimeout(fetchLiveMetrics, 1500);
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : `Failed to ${action} ${selectedWorkload.inst.name}`);
+      setActionError({
+        hostId: reqHostId,
+        key: reqWorkloadKey,
+        message: err instanceof Error ? err.message : `Failed to ${action} ${reqWorkloadName}`,
+      });
     } finally {
       setActionBusy(false);
     }
@@ -1768,9 +1773,9 @@ export const ClusterVisualizer3D: React.FC<ClusterVisualizer3DProps> = ({
                   <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
                     Power Controls
                   </div>
-                  {actionError && (
+                  {actionError && actionError.hostId === snapshot.host.id && actionError.key === selectedWorkload.key && (
                     <div className="px-2.5 py-1.5 rounded bg-red-500/15 border border-red-500/40 text-red-300 text-[11px] font-mono break-words">
-                      {actionError}
+                      {actionError.message}
                     </div>
                   )}
                   <div className="grid grid-cols-3 gap-1.5">
