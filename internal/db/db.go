@@ -260,6 +260,9 @@ CREATE TABLE IF NOT EXISTS oidc_config (
 	redirect_url TEXT NOT NULL DEFAULT '',
 	default_role TEXT NOT NULL DEFAULT 'viewer' CHECK(default_role IN ('admin', 'operator', 'viewer')),
 	auto_create_users INTEGER NOT NULL DEFAULT 0,
+	groups_claim TEXT NOT NULL DEFAULT 'groups',
+	admin_group TEXT NOT NULL DEFAULT '',
+	operator_group TEXT NOT NULL DEFAULT '',
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -1282,6 +1285,26 @@ var schemaMigrations = []SchemaMigration{
 			for _, st := range stmts {
 				if _, err := conn.Exec(st); err != nil && !containsSubstring(err.Error(), "duplicate column") {
 					return fmt.Errorf("migration 0011: %w", err)
+				}
+			}
+			return nil
+		},
+	},
+	{
+		Version: 12,
+		Name:    "0012_oidc_group_role_mapping",
+		Apply: func(conn *sql.DB) error {
+			stmts := []string{
+				`ALTER TABLE oidc_config ADD COLUMN groups_claim TEXT NOT NULL DEFAULT 'groups'`,
+				`ALTER TABLE oidc_config ADD COLUMN admin_group TEXT NOT NULL DEFAULT ''`,
+				`ALTER TABLE oidc_config ADD COLUMN operator_group TEXT NOT NULL DEFAULT ''`,
+			}
+			for _, st := range stmts {
+				if _, err := conn.Exec(st); err != nil {
+					msg := strings.ToLower(err.Error())
+					if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") {
+						return fmt.Errorf("migration 0012: %w", err)
+					}
 				}
 			}
 			return nil

@@ -546,6 +546,9 @@ export interface OIDCConfig {
   redirect_url: string;
   default_role: Role;
   auto_create_users: boolean;
+  groups_claim: string;
+  admin_group: string;
+  operator_group: string;
 }
 
 export interface SystemBackupConfig {

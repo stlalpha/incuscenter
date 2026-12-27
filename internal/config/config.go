@@ -12,6 +12,22 @@ import (
 	"time"
 )
 
+// OIDCEnvConfig holds optional declarative OIDC settings loaded from environment variables.
+type OIDCEnvConfig struct {
+	Configured      bool
+	Enabled         bool
+	ProviderName    string
+	IssuerURL       string
+	ClientID        string
+	ClientSecret    string
+	RedirectURL     string
+	DefaultRole     string
+	AutoCreateUsers bool
+	GroupsClaim     string
+	AdminGroup      string
+	OperatorGroup   string
+}
+
 // Config holds server-wide runtime settings.
 type Config struct {
 	ListenAddr      string
@@ -31,6 +47,7 @@ type Config struct {
 	StaticDevOrigin string
 	PublicOrigin    string
 	TrustedProxies  string
+	OIDC            OIDCEnvConfig
 }
 
 // Load reads configuration from environment variables with safe defaults.
@@ -54,6 +71,23 @@ func Load() (*Config, error) {
 		devOrigin = strings.TrimRight(strings.TrimSpace(v), "/")
 	}
 
+	_, oidcEnabledSet := os.LookupEnv("INCUSCENTER_OIDC_ENABLED")
+	oidcIssuer := strings.TrimRight(strings.TrimSpace(os.Getenv("INCUSCENTER_OIDC_ISSUER_URL")), "/")
+	oidcCfg := OIDCEnvConfig{
+		Configured:      oidcEnabledSet || oidcIssuer != "",
+		Enabled:         getEnvBool("INCUSCENTER_OIDC_ENABLED", oidcIssuer != ""),
+		ProviderName:    strings.TrimSpace(getEnv("INCUSCENTER_OIDC_PROVIDER_NAME", "SSO (OIDC)")),
+		IssuerURL:       oidcIssuer,
+		ClientID:        strings.TrimSpace(os.Getenv("INCUSCENTER_OIDC_CLIENT_ID")),
+		ClientSecret:    strings.TrimSpace(os.Getenv("INCUSCENTER_OIDC_CLIENT_SECRET")),
+		RedirectURL:     strings.TrimSpace(os.Getenv("INCUSCENTER_OIDC_REDIRECT_URL")),
+		DefaultRole:     strings.ToLower(strings.TrimSpace(getEnv("INCUSCENTER_OIDC_DEFAULT_ROLE", "viewer"))),
+		AutoCreateUsers: getEnvBool("INCUSCENTER_OIDC_AUTO_CREATE_USERS", false),
+		GroupsClaim:     strings.TrimSpace(getEnv("INCUSCENTER_OIDC_GROUPS_CLAIM", "groups")),
+		AdminGroup:      strings.TrimSpace(os.Getenv("INCUSCENTER_OIDC_ADMIN_GROUP")),
+		OperatorGroup:   strings.TrimSpace(os.Getenv("INCUSCENTER_OIDC_OPERATOR_GROUP")),
+	}
+
 	return &Config{
 		ListenAddr:      getEnv("INCUSCENTER_LISTEN", "127.0.0.1:8080"),
 		DataDir:         dataDir,
@@ -72,6 +106,7 @@ func Load() (*Config, error) {
 		StaticDevOrigin: devOrigin,
 		PublicOrigin:    strings.TrimRight(strings.TrimSpace(os.Getenv("INCUSCENTER_PUBLIC_ORIGIN")), "/"),
 		TrustedProxies:  strings.TrimSpace(os.Getenv("INCUSCENTER_TRUSTED_PROXIES")),
+		OIDC:            oidcCfg,
 	}, nil
 }
 

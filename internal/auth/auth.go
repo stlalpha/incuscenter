@@ -448,13 +448,24 @@ func (s *Service) GetUserByOIDCSub(ctx context.Context, sub string) (*User, erro
 	}
 	u := &User{
 		ID: id, Username: username, DisplayName: displayName,
-		Role: Role(role), IsActive: active == 1, CreatedAt: createdAt,
+		Role: Role(role), IsActive: active == 1, OIDCSub: sub, CreatedAt: createdAt,
 	}
 	if lastLogin.Valid {
 		t := lastLogin.Time
 		u.LastLoginAt = &t
 	}
 	return u, nil
+}
+
+// SyncUserRole updates a user's global provider role (e.g. from OIDC group claims) without revoking active login flow.
+func (s *Service) SyncUserRole(ctx context.Context, userID int64, role Role) (*User, error) {
+	if RoleLevel(role) == 0 {
+		return nil, fmt.Errorf("invalid global role %q", role)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE users SET role = ? WHERE id = ?`, string(role), userID); err != nil {
+		return nil, err
+	}
+	return s.GetUser(ctx, userID)
 }
 
 // ErrOIDCSubTaken is returned when an OIDC subject is already bound to a different user.
