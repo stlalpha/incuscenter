@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"incuscenter/internal/auth"
+	"incuscenter/internal/config"
 	"incuscenter/internal/crypto"
 	"incuscenter/internal/outbound"
 )
@@ -27,6 +28,9 @@ type oidcConfigRecord struct {
 	RedirectURL     string    `json:"redirect_url"`
 	DefaultRole     auth.Role `json:"default_role"`
 	AutoCreateUsers bool      `json:"auto_create_users"`
+	GroupsClaim     string    `json:"groups_claim"`
+	AdminGroup      string    `json:"admin_group"`
+	OperatorGroup   string    `json:"operator_group"`
 	encryptedSecret string
 }
 
@@ -65,15 +69,17 @@ func (s *Server) loadOIDCConfig(ctx context.Context) (*oidcConfigRecord, error) 
 	cfg := &oidcConfigRecord{
 		ProviderName: "SSO (OIDC)",
 		DefaultRole:  auth.RoleViewer,
+		GroupsClaim:  "groups",
 	}
 	var enabled, autoCreate int
 	var role string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT enabled, provider_name, issuer_url, client_id, encrypted_client_secret,
-		       redirect_url, default_role, auto_create_users
+		       redirect_url, default_role, auto_create_users,
+		       COALESCE(groups_claim, 'groups'), COALESCE(admin_group, ''), COALESCE(operator_group, '')
 		FROM oidc_config WHERE id = 1
 	`).Scan(&enabled, &cfg.ProviderName, &cfg.IssuerURL, &cfg.ClientID, &cfg.encryptedSecret,
-		&cfg.RedirectURL, &role, &autoCreate)
+		&cfg.RedirectURL, &role, &autoCreate, &cfg.GroupsClaim, &cfg.AdminGroup, &cfg.OperatorGroup)
 	if err == sql.ErrNoRows {
 		return cfg, nil
 	}
@@ -84,7 +90,100 @@ func (s *Server) loadOIDCConfig(ctx context.Context) (*oidcConfigRecord, error) 
 	cfg.AutoCreateUsers = autoCreate == 1
 	cfg.HasClientSecret = cfg.encryptedSecret != ""
 	cfg.DefaultRole = auth.Role(role)
+	if strings.TrimSpace(cfg.GroupsClaim) == "" {
+		cfg.GroupsClaim = "groups"
+	}
 	return cfg, nil
+}
+
+func (s *Server) saveOIDCConfig(ctx context.Context, cfg oidcConfigRecord, plaintextSecret string) error {
+	if auth.RoleLevel(cfg.DefaultRole) == 0 {
+		cfg.DefaultRole = auth.RoleViewer
+	}
+	if strings.TrimSpace(cfg.ProviderName) == "" {
+		cfg.ProviderName = "SSO (OIDC)"
+	}
+	cfg.IssuerURL = strings.TrimRight(strings.TrimSpace(cfg.IssuerURL), "/")
+	cfg.RedirectURL = strings.TrimSpace(cfg.RedirectURL)
+	cfg.ClientID = strings.TrimSpace(cfg.ClientID)
+	cfg.GroupsClaim = strings.TrimSpace(cfg.GroupsClaim)
+	if cfg.GroupsClaim == "" {
+		cfg.GroupsClaim = "groups"
+	}
+	cfg.AdminGroup = strings.TrimSpace(cfg.AdminGroup)
+	cfg.OperatorGroup = strings.TrimSpace(cfg.OperatorGroup)
+
+	if cfg.Enabled {
+		if err := validateOIDCIssuerURL(cfg.IssuerURL); err != nil {
+			return err
+		}
+		if err := validateOIDCRedirectURL(cfg.RedirectURL); err != nil {
+			return err
+		}
+		if cfg.ClientID == "" {
+			return fmt.Errorf("client_id is required when OIDC is enabled")
+		}
+	}
+	existing, err := s.loadOIDCConfig(ctx)
+	if err != nil {
+		return err
+	}
+	encSecret := existing.encryptedSecret
+	if strings.TrimSpace(plaintextSecret) != "" {
+		encSecret, err = s.vault.Encrypt([]byte(strings.TrimSpace(plaintextSecret)))
+		if err != nil {
+			return fmt.Errorf("encrypt client secret failed: %w", err)
+		}
+	}
+	enabledInt, autoInt := 0, 0
+	if cfg.Enabled {
+		enabledInt = 1
+	}
+	if cfg.AutoCreateUsers {
+		autoInt = 1
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO oidc_config (
+			id, enabled, provider_name, issuer_url, client_id, encrypted_client_secret,
+			redirect_url, default_role, auto_create_users, groups_claim, admin_group, operator_group, updated_at
+		)
+		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(id) DO UPDATE SET
+			enabled = excluded.enabled,
+			provider_name = excluded.provider_name,
+			issuer_url = excluded.issuer_url,
+			client_id = excluded.client_id,
+			encrypted_client_secret = excluded.encrypted_client_secret,
+			redirect_url = excluded.redirect_url,
+			default_role = excluded.default_role,
+			auto_create_users = excluded.auto_create_users,
+			groups_claim = excluded.groups_claim,
+			admin_group = excluded.admin_group,
+			operator_group = excluded.operator_group,
+			updated_at = CURRENT_TIMESTAMP
+	`, enabledInt, strings.TrimSpace(cfg.ProviderName), cfg.IssuerURL,
+		cfg.ClientID, encSecret, cfg.RedirectURL, string(cfg.DefaultRole), autoInt,
+		cfg.GroupsClaim, cfg.AdminGroup, cfg.OperatorGroup)
+	return err
+}
+
+// SyncOIDCConfigFromEnv idempotently applies declarative INCUSCENTER_OIDC_* settings on startup.
+func (s *Server) SyncOIDCConfigFromEnv(ctx context.Context, envCfg config.OIDCEnvConfig) error {
+	if !envCfg.Configured {
+		return nil
+	}
+	return s.saveOIDCConfig(ctx, oidcConfigRecord{
+		Enabled:         envCfg.Enabled,
+		ProviderName:    envCfg.ProviderName,
+		IssuerURL:       envCfg.IssuerURL,
+		ClientID:        envCfg.ClientID,
+		RedirectURL:     envCfg.RedirectURL,
+		DefaultRole:     auth.Role(envCfg.DefaultRole),
+		AutoCreateUsers: envCfg.AutoCreateUsers,
+		GroupsClaim:     envCfg.GroupsClaim,
+		AdminGroup:      envCfg.AdminGroup,
+		OperatorGroup:   envCfg.OperatorGroup,
+	}, envCfg.ClientSecret)
 }
 
 func (s *Server) handleGetOIDCConfig(w http.ResponseWriter, r *http.Request) {
@@ -107,79 +206,100 @@ func (s *Server) handleUpdateOIDCConfig(w http.ResponseWriter, r *http.Request) 
 		RedirectURL     string    `json:"redirect_url"`
 		DefaultRole     auth.Role `json:"default_role"`
 		AutoCreateUsers bool      `json:"auto_create_users"`
+		GroupsClaim     string    `json:"groups_claim"`
+		AdminGroup      string    `json:"admin_group"`
+		OperatorGroup   string    `json:"operator_group"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if !auth.ValidRole(req.DefaultRole) {
-		req.DefaultRole = auth.RoleViewer
+	rec := oidcConfigRecord{
+		Enabled:         req.Enabled,
+		ProviderName:    req.ProviderName,
+		IssuerURL:       req.IssuerURL,
+		ClientID:        req.ClientID,
+		RedirectURL:     req.RedirectURL,
+		DefaultRole:     req.DefaultRole,
+		AutoCreateUsers: req.AutoCreateUsers,
+		GroupsClaim:     req.GroupsClaim,
+		AdminGroup:      req.AdminGroup,
+		OperatorGroup:   req.OperatorGroup,
 	}
-	if strings.TrimSpace(req.ProviderName) == "" {
-		req.ProviderName = "SSO (OIDC)"
-	}
-	req.IssuerURL = strings.TrimRight(strings.TrimSpace(req.IssuerURL), "/")
-	req.RedirectURL = strings.TrimSpace(req.RedirectURL)
-	if req.Enabled {
-		if err := validateOIDCIssuerURL(req.IssuerURL); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
+	if err := s.saveOIDCConfig(r.Context(), rec, req.ClientSecret); err != nil {
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "encrypt client secret") {
+			status = http.StatusInternalServerError
 		}
-		if err := validateOIDCRedirectURL(req.RedirectURL); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if strings.TrimSpace(req.ClientID) == "" {
-			writeError(w, http.StatusBadRequest, "client_id is required when OIDC is enabled")
-			return
-		}
-	}
-	existing, err := s.loadOIDCConfig(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	encSecret := existing.encryptedSecret
-	if strings.TrimSpace(req.ClientSecret) != "" {
-		encSecret, err = s.vault.Encrypt([]byte(strings.TrimSpace(req.ClientSecret)))
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "encrypt client secret failed")
-			return
-		}
-	}
-
-	enabledInt, autoInt := 0, 0
-	if req.Enabled {
-		enabledInt = 1
-	}
-	if req.AutoCreateUsers {
-		autoInt = 1
-	}
-	_, err = s.db.ExecContext(r.Context(), `
-		INSERT INTO oidc_config (id, enabled, provider_name, issuer_url, client_id, encrypted_client_secret, redirect_url, default_role, auto_create_users, updated_at)
-		VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-		ON CONFLICT(id) DO UPDATE SET
-			enabled = excluded.enabled,
-			provider_name = excluded.provider_name,
-			issuer_url = excluded.issuer_url,
-			client_id = excluded.client_id,
-			encrypted_client_secret = excluded.encrypted_client_secret,
-			redirect_url = excluded.redirect_url,
-			default_role = excluded.default_role,
-			auto_create_users = excluded.auto_create_users,
-			updated_at = CURRENT_TIMESTAMP
-	`, enabledInt, strings.TrimSpace(req.ProviderName), strings.TrimRight(strings.TrimSpace(req.IssuerURL), "/"),
-		strings.TrimSpace(req.ClientID), encSecret, strings.TrimSpace(req.RedirectURL), string(req.DefaultRole), autoInt)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, status, err.Error())
 		return
 	}
 	s.authSvc.RecordAudit(r.Context(), actor, "oidc.update", "oidc_config", "default", "success", map[string]any{
-		"enabled":    req.Enabled,
-		"issuer_url": req.IssuerURL,
+		"enabled":        req.Enabled,
+		"issuer_url":     strings.TrimRight(strings.TrimSpace(req.IssuerURL), "/"),
+		"groups_claim":   req.GroupsClaim,
+		"admin_group":    req.AdminGroup,
+		"operator_group": req.OperatorGroup,
 	})
 	updated, _ := s.loadOIDCConfig(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{"oidc": updated})
+}
+
+func extractOIDCGroups(raw map[string]any, claimName string) []string {
+	if raw == nil {
+		return nil
+	}
+	key := strings.TrimSpace(claimName)
+	if key == "" {
+		key = "groups"
+	}
+	val, ok := raw[key]
+	if !ok || val == nil {
+		return nil
+	}
+	switch v := val.(type) {
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, s := range v {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case string:
+		if strings.TrimSpace(v) != "" {
+			return []string{strings.TrimSpace(v)}
+		}
+	}
+	return nil
+}
+
+func resolveOIDCRole(cfg *oidcConfigRecord, groups []string) auth.Role {
+	role := cfg.DefaultRole
+	if auth.RoleLevel(role) == 0 {
+		role = auth.RoleViewer
+	}
+	adminGrp := strings.TrimSpace(cfg.AdminGroup)
+	opGrp := strings.TrimSpace(cfg.OperatorGroup)
+	for _, g := range groups {
+		if adminGrp != "" && g == adminGrp {
+			return auth.RoleAdmin
+		}
+	}
+	for _, g := range groups {
+		if opGrp != "" && g == opGrp {
+			return auth.RoleOperator
+		}
+	}
+	return role
 }
 
 func (s *Server) oidcHTTPClient() *http.Client {
@@ -277,10 +397,14 @@ func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   300,
 	})
 
+	scope := "openid profile email"
+	if strings.TrimSpace(cfg.AdminGroup) != "" || strings.TrimSpace(cfg.OperatorGroup) != "" {
+		scope = "openid profile email groups"
+	}
 	q := url.Values{
 		"client_id":             {cfg.ClientID},
 		"response_type":         {"code"},
-		"scope":                 {"openid profile email"},
+		"scope":                 {scope},
 		"redirect_uri":          {redirectURL},
 		"state":                 {state},
 		"code_challenge":        {challenge},
@@ -397,16 +521,26 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer uResp.Body.Close()
+	uRaw, err := io.ReadAll(io.LimitReader(uResp.Body, 1<<20))
+	if err != nil {
+		http.Error(w, "Userinfo read failed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
 	var claims struct {
 		Sub               string `json:"sub"`
 		PreferredUsername string `json:"preferred_username"`
 		Email             string `json:"email"`
 		Name              string `json:"name"`
 	}
-	if err := json.NewDecoder(uResp.Body).Decode(&claims); err != nil {
+	if err := json.Unmarshal(uRaw, &claims); err != nil {
 		http.Error(w, "Invalid userinfo JSON", http.StatusBadGateway)
 		return
 	}
+	var rawClaims map[string]any
+	_ = json.Unmarshal(uRaw, &rawClaims)
+	groups := extractOIDCGroups(rawClaims, cfg.GroupsClaim)
+	resolvedRole := resolveOIDCRole(cfg, groups)
+	groupSyncEnabled := strings.TrimSpace(cfg.AdminGroup) != "" || strings.TrimSpace(cfg.OperatorGroup) != ""
 	sub := strings.TrimSpace(claims.Sub)
 	if sub == "" {
 		http.Error(w, "OIDC userinfo missing required sub claim", http.StatusBadRequest)
@@ -446,7 +580,7 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		if disp == "" {
 			disp = username
 		}
-		user, err = s.authSvc.CreateUser(r.Context(), username, disp, randPass, cfg.DefaultRole)
+		user, err = s.authSvc.CreateUser(r.Context(), username, disp, randPass, resolvedRole)
 		if err != nil {
 			http.Error(w, "Failed to provision OIDC user: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -454,6 +588,10 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		if err := s.authSvc.SetUserOIDCSub(r.Context(), user.ID, sub); err != nil {
 			http.Error(w, "Failed to bind OIDC subject: "+err.Error(), http.StatusInternalServerError)
 			return
+		}
+	} else if groupSyncEnabled && user.Role != resolvedRole {
+		if updated, uErr := s.authSvc.SyncUserRole(r.Context(), user.ID, resolvedRole); uErr == nil && updated != nil {
+			user = updated
 		}
 	}
 	if !user.IsActive {

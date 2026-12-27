@@ -144,6 +144,14 @@ func main() {
 	apiSrv.SetControlSlot(slot)
 	apiSrv.SetHACoordinator(haCoord)
 
+	if (haCoord == nil || haCoord.IsLeader()) && cfg.OIDC.Configured {
+		if err := apiSrv.SyncOIDCConfigFromEnv(ctx, cfg.OIDC); err != nil {
+			log.Printf("sync OIDC config from env warning: %v", err)
+		} else {
+			log.Printf("synced declarative OIDC configuration (enabled=%t, provider=%q)", cfg.OIDC.Enabled, cfg.OIDC.ProviderName)
+		}
+	}
+
 	notifEng := apiSrv.NotifEngine()
 
 	col.SetOnCertExpiry(func(cbCtx context.Context, hostID, hostName string, warnings []string) {

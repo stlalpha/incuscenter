@@ -129,6 +129,9 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
     redirect_url: '',
     default_role: 'viewer',
     auto_create_users: false,
+    groups_claim: 'groups',
+    admin_group: '',
+    operator_group: '',
   });
   const [oidcSecret, setOidcSecret] = useState('');
   const [oidcMsg, setOidcMsg] = useState('');
@@ -1056,6 +1059,33 @@ export const AdminViews: React.FC<AdminViewsProps> = ({
                 <option value="operator">Operator</option>
                 <option value="admin">Admin</option>
               </select>
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Groups Claim Name</label>
+              <input
+                value={oidc.groups_claim || 'groups'}
+                onChange={(e) => setOidc({ ...oidc, groups_claim: e.target.value })}
+                placeholder="groups"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Admin Group (optional)</label>
+              <input
+                value={oidc.admin_group || ''}
+                onChange={(e) => setOidc({ ...oidc, admin_group: e.target.value })}
+                placeholder="mc-infra-admins"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-semibold text-slate-600 mb-1">Operator Group (optional)</label>
+              <input
+                value={oidc.operator_group || ''}
+                onChange={(e) => setOidc({ ...oidc, operator_group: e.target.value })}
+                placeholder="infra-operators"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded font-mono"
+              />
             </div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
